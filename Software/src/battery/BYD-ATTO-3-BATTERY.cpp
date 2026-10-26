@@ -7,6 +7,12 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 #include "../devboard/utils/logging.h"
+#include "BYD-ATTO-3-DUAL-PACK.h"
+
+// One setting for the whole bank, stored with battery 1; battery 2's copy is never loaded.
+static bool native_termination_on() {
+  return datalayer_extended.bydAtto3.native_termination_enabled;
+}
 
 // BYD UDS 0x27 Seed-to-Key Algorithm (Endian-Safe)
 uint16_t byd_generate_key(uint16_t seed, uint32_t keyK) {
@@ -92,7 +98,7 @@ void BydAttoBattery::
 
   // AC-like top-of-charge taper. A live charge session moves the taper window up to the BMS's own
   // termination band so the pack, not BE, decides when the charge is over.
-  const bool native_termination = datalayer_bydatto && datalayer_bydatto->native_termination_enabled;
+  const bool native_termination = native_termination_on();
   const bool session_charging = chargeSessionState == CHG_SESSION_CHARGING;
   // Below the handover point the BMS charge advisory still governs, so a cold or otherwise derated
   // pack is respected; only near the band is the advisory ignored (it collapses ~200mV early there).
@@ -244,7 +250,7 @@ void BydAttoBattery::
   const bool rails_owned = chargeSessionState == CHG_SESSION_CHARGING || chargeSessionState == CHG_SESSION_FINISHING ||
                            (chargeSessionState == CHG_SESSION_HOLD && chargeSessionTerminated) || chargeTerminatedRails;
   // Turning native termination off restores the stock limits immediately.
-  const bool session_owns_top = rails_owned && datalayer_bydatto && datalayer_bydatto->native_termination_enabled;
+  const bool session_owns_top = rails_owned && native_termination_on();
   datalayer_battery->info.max_cell_voltage_mV = session_owns_top ? SESSION_CELL_CLAMP_MV : MAX_CELL_VOLTAGE_MV;
   datalayer_battery->info.max_cell_voltage_deviation_mV =
       session_owns_top ? SESSION_DELTA_LIMIT_MV : MAX_CELL_DEVIATION_MV;
@@ -266,7 +272,7 @@ void BydAttoBattery::
   // Pack-internal contactors: DC bus is live once the pack confirms the main contactor
   // closed (same 0x344 bit7 feedback used to gate power above). Guarded so the GPIO
   // contactor state machine stays authoritative when enabled.
-  if (!contactor_control_enabled) {
+  if (!contactor_control_enabled && !byd_dual_pack.configured()) {
     datalayer.system.status.dc_bus_live = (contactor_feedback & BMS_FEEDBACK_MAIN_CLOSED) != 0;
   }
 
@@ -441,6 +447,9 @@ void BydAttoBattery::
       dtc_rx_active = false;
     }
   }
+  if (battery_index == 2 && byd_dual_pack.configured()) {
+    byd_dual_pack.apply_limits();
+  }
 }
 
 void BydAttoBattery::handle_auto_soc_calibration(bool crit_taper, uint32_t dt_ms, uint32_t now_ms) {
@@ -516,6 +525,12 @@ void BydAttoBattery::handle_auto_soc_calibration(bool crit_taper, uint32_t dt_ms
 }
 
 void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
+  // Frames behind coordinated contactor decisions are eight bytes; a short one must not refresh
+  // a freshness timestamp from padding.
+  if (rx_frame.DLC != 8 && (rx_frame.ID == 0x344 || rx_frame.ID == 0x345 || rx_frame.ID == 0x438 ||
+                            rx_frame.ID == 0x444 || rx_frame.ID == 0x446 || rx_frame.ID == 0x447)) {
+    return;
+  }
   switch (rx_frame.ID) {
     case 0x244:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
@@ -563,6 +578,7 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         BMS_allowed_discharge_power = (rx_frame.data.u8[1] << 8) | rx_frame.data.u8[0];  // 0.1kW, same as DID 0x000E
         BMS_allowed_charge_power = (rx_frame.data.u8[3] << 8) | rx_frame.data.u8[2];     // 0.1kW, same as DID 0x000A
+        lastPowerSampleMillis = millis();
       } else {
         datalayer_battery->status.CAN_error_counter++;
       }
@@ -614,6 +630,9 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           const uint16_t deviation_dV =
               (candidate_dV > reference_dV) ? (candidate_dV - reference_dV) : (reference_dV - candidate_dV);
           battery_voltage_dV = (deviation_dV <= VOLTAGE_CROSSCHECK_TOLERANCE_DV) ? candidate_dV : 0;
+          if (battery_voltage_dV) {
+            lastVoltageSampleMillis = millis();
+          }
         }
       } else {
         datalayer_battery->status.CAN_error_counter++;
@@ -704,6 +723,7 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         BMS_lowest_cell_voltage_mV = rx_frame.data.u8[1] | ((rx_frame.data.u8[2] & 0x0F) << 8);
         BMS_max_cell_voltage_number = rx_frame.data.u8[4] + dm_pack;
         BMS_highest_cell_voltage_mV = rx_frame.data.u8[5] | ((rx_frame.data.u8[6] & 0x0F) << 8);
+        lastCellSampleMillis = millis();
       } else {
         datalayer_battery->status.CAN_error_counter++;
       }
@@ -717,6 +737,7 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         BMS_highest_cell_temperature = (rx_frame.data.u8[3] - 40);
         battery_highprecision_SOC = ((rx_frame.data.u8[5] & 0x0F) << 8) | rx_frame.data.u8[4];  // 03 E0 = 992 = 99.2%
         BMS_average_cell_temperature = (rx_frame.data.u8[6] - 40);
+        lastTemperatureSampleMillis = millis();
       } else {
         datalayer_battery->status.CAN_error_counter++;
       }
@@ -951,9 +972,10 @@ void BydAttoBattery::end_charge_session(const char* reason) {
     return;
   }
   chargeSessionState = CHG_SESSION_IDLE;
-  chargeSessionTerminated = false;
+  // In a coordinated bank, opening ends the wire session but not the full-pack inhibit.
+  chargeSessionTerminated = bank_managed && chargeSessionTerminated;
   chargeDonePending = false;
-  chargeRearmAllowed = true;
+  chargeRearmAllowed = !chargeSessionTerminated;
   chargeRampDone = false;
   chargeArmCurrentSinceMillis = 0;
   chargeRearmDischargeSinceMillis = 0;
@@ -979,7 +1001,8 @@ void BydAttoBattery::confirm_charge_termination() {
     datalayer_bydatto->termination_cell_max_number = BMS_max_cell_voltage_number;
     datalayer_bydatto->termination_cell_min_number = BMS_min_cell_voltage_number;
     chargeTerminatedRails = true;
-    if (datalayer_bydatto->balancing_enabled && datalayer_battery == &datalayer.battery && !balancingCycleDone) {
+    if (datalayer_bydatto->balancing_enabled && datalayer_battery == &datalayer.battery &&
+        !user_selected_second_battery && !balancingCycleDone) {
       balancingState = BALANCING_ARMED;
       balancingStateMillis = millis();
     }
@@ -990,10 +1013,9 @@ void BydAttoBattery::confirm_charge_termination() {
 }
 
 void BydAttoBattery::handle_charge_session(unsigned long currentMillis) {
-  // Primary battery only: inverter charge limits are computed from battery 1 alone, so a session on
-  // a secondary battery could never stop the bank when its BMS terminates.
-  const bool enabled =
-      datalayer_bydatto && datalayer_bydatto->native_termination_enabled && datalayer_battery == &datalayer.battery;
+  // Every pack runs its own session; the aggregate takes the lowest limit, so either pack's
+  // termination stops charging for the bank.
+  const bool enabled = native_termination_on();
   const bool pack_closed = (contactor_feedback & BMS_FEEDBACK_MAIN_CLOSED) != 0;
   const bool charge_flag = (contactor_feedback & BMS_FEEDBACK_CHARGE_FLAG) != 0;
   const int16_t current_dA = datalayer_battery->status.current_dA;
@@ -1033,7 +1055,7 @@ void BydAttoBattery::handle_charge_session(unsigned long currentMillis) {
         }
         // Only a fresh 0x85 after the pack has been seen at rest counts as the battery resuming on
         // its own. At stand-down the old charge flag lingers for a second and must not re-enter.
-        if (charge_flag && chargeRestFlagSeenClear && enabled && chargeRearmAllowed &&
+        if (charge_flag && chargeRestFlagSeenClear && enabled && !bank_inhibit_session && chargeRearmAllowed &&
             contactorState != CONTACTORS_AWAIT_ZERO_CURRENT) {
           enter_charge_delivery(currentMillis);
           break;
@@ -1042,7 +1064,12 @@ void BydAttoBattery::handle_charge_session(unsigned long currentMillis) {
       // A terminated charge stays blocked until the pack has actually been discharged, otherwise the
       // cells relax below the band and the charge simply restarts.
       if (chargeSessionTerminated && !chargeRearmAllowed) {
-        if (current_dA <= SESSION_REARM_DISCHARGE_dA) {
+        // Only a fresh reading from a closed pack proves a real discharge. A stale sample, or an
+        // open pack's leftover value, must not rearm it.
+        const bool fresh_sample = lastCurrentSampleMillis && currentMillis - lastCurrentSampleMillis < 3000 &&
+                                  lastContactorFeedbackMillis && currentMillis - lastContactorFeedbackMillis < 3000;
+        if (pack_closed && contactorState == CONTACTORS_ACTIVE && fresh_sample &&
+            current_dA <= SESSION_REARM_DISCHARGE_dA) {
           if (chargeRearmDischargeSinceMillis == 0) {
             chargeRearmDischargeSinceMillis = currentMillis;
           } else if (currentMillis - chargeRearmDischargeSinceMillis >= SESSION_REARM_DWELL_MS) {
@@ -1057,7 +1084,8 @@ void BydAttoBattery::handle_charge_session(unsigned long currentMillis) {
       }
       // A user charge limit below the session tail could never reach the termination band, so don't
       // start a session that cannot finish.
-      if (enabled && chargeRearmAllowed && !chargeBackoffActive && pack_closed && contactorState == CONTACTORS_ACTIVE &&
+      if (enabled && !bank_inhibit_session && chargeRearmAllowed && !chargeBackoffActive && pack_closed &&
+          contactorState == CONTACTORS_ACTIVE &&
           datalayer.battery_settings.max_user_set_charge_dA >= SESSION_TAIL_CURRENT_dA) {
         if (current_dA >= SESSION_ARM_CURRENT_dA) {
           if (chargeArmCurrentSinceMillis == 0) {
@@ -1132,7 +1160,9 @@ void BydAttoBattery::handle_balancing(unsigned long currentMillis) {
   if (!datalayer_bydatto) {
     return;
   }
-  const bool enabled = datalayer_bydatto->balancing_enabled && datalayer_battery == &datalayer.battery;
+  // A lone pack's open/reclose would reconnect it to a bank the other pack is still holding up.
+  const bool enabled =
+      datalayer_bydatto->balancing_enabled && datalayer_battery == &datalayer.battery && !user_selected_second_battery;
   const bool pack_closed = (contactor_feedback & BMS_FEEDBACK_MAIN_CLOSED) != 0;
   // Still closed only because the open has not finished yet, which is not the same as closed.
   const bool open_in_flight = contactorState == CONTACTORS_AWAIT_ZERO_CURRENT || contactorState == CONTACTORS_OPENING ||
@@ -1344,7 +1374,7 @@ void BydAttoBattery::handle_contactor_control(unsigned long currentMillis) {
   if (!contactorControlInitialized) {
     previousContactorsAllowedClosed = contactorsAllowedClosed;
     contactorControlInitialized = true;
-    if (!contactorsAllowedClosed) {
+    if (!contactorsAllowedClosed && !bank_managed) {
       set_12D_payload(0x50, 0x18, 0x02, 0x20, 0x04, 0x31);  // Active-ack pattern
       contactorState = CONTACTORS_BOOT_ESTOP;
     }
@@ -1356,7 +1386,9 @@ void BydAttoBattery::handle_contactor_control(unsigned long currentMillis) {
       requestContactorOpen = true;
     } else {
       clear_event(EVENT_BYD_CONTACTOR_CLOSE_BLOCKED, battery_index);
-      requestContactorClose = true;
+      if (!bank_managed) {
+        requestContactorClose = true;  // a coordinated bank closes its packs itself
+      }
     }
   }
 
@@ -1384,6 +1416,8 @@ void BydAttoBattery::handle_contactor_control(unsigned long currentMillis) {
                        (!datalayer.system.status.inverter_allows_contactor_closing ? 2 : 0) |
                        (datalayer.system.status.system_status == FAULT ? 4 : 0);
       set_event(EVENT_BYD_CONTACTOR_CLOSE_BLOCKED, reason, battery_index);
+    } else if (bank_managed && !bank_close_allowed) {
+      // The dual-pack coordinator has not authorised this pack; it decides when it may join.
     } else if (contactorState == CONTACTORS_AWAIT_ZERO_CURRENT) {
       // Cancel the pending open (shutdown not sent yet). If the pack already closed, resume the
       // drive-ready hold; if it was still precharging, resume the close so it finishes properly
@@ -1893,6 +1927,9 @@ void BydAttoBattery::handle_cell_balance_time_poll(unsigned long currentMillis) 
 }
 
 void BydAttoBattery::transmit_can(unsigned long currentMillis) {
+  if (battery_index == 1 && byd_dual_pack.configured()) {
+    byd_dual_pack.update(currentMillis);
+  }
   //Send 50ms message
   if (currentMillis - previousMillis50 >= INTERVAL_50_MS) {
     previousMillis50 = currentMillis;

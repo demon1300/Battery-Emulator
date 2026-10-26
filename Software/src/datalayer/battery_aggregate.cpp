@@ -153,6 +153,17 @@ static void apply_soc_window(DATALAYER_AGGREGATE_TYPE& agg) {
  * The limit fields are deliberately not touched here - see combine_pack_limits() and
  * update_aggregate_limits().
  */
+/* The DC link voltage comes from a pack that is actually on it. */
+static uint16_t link_voltage_dV() {
+  if (!datalayer.battery.status.off_dc_link)
+    return datalayer.battery.status.voltage_dV;
+  if (battery2 && !datalayer.battery2.status.off_dc_link)
+    return datalayer.battery2.status.voltage_dV;
+  if (battery3 && !datalayer.battery3.status.off_dc_link)
+    return datalayer.battery3.status.voltage_dV;
+  return datalayer.battery.status.voltage_dV;
+}
+
 void update_aggregate_values() {
   DATALAYER_AGGREGATE_TYPE& agg = datalayer.aggregate;
 
@@ -181,8 +192,10 @@ void update_aggregate_values() {
   agg.total_charged_battery_Wh = datalayer.battery.status.total_charged_battery_Wh;
   agg.total_discharged_battery_Wh = datalayer.battery.status.total_discharged_battery_Wh;
 
-  uint16_t lowest_soc = datalayer.battery.status.real_soc;
-  uint16_t highest_soc = datalayer.battery.status.real_soc;
+  /* A pack deliberately taken off the link is treated like one that has not joined it. */
+  const bool primary_on_link = !datalayer.battery.status.off_dc_link;
+  uint16_t lowest_soc = primary_on_link ? datalayer.battery.status.real_soc : UINT16_MAX;
+  uint16_t highest_soc = primary_on_link ? datalayer.battery.status.real_soc : 0;
 
   if (datalayer.system.info.configured_batteries > 1) {
     const DATALAYER_BATTERY_TYPE* extra_pack[2] = {battery2 ? &datalayer.battery2 : nullptr,
@@ -211,7 +224,7 @@ void update_aggregate_values() {
       agg.temperature_max_dC = MAX(agg.temperature_max_dC, pack->status.temperature_max_dC);
       agg.temperature_min_dC = MIN(agg.temperature_min_dC, pack->status.temperature_min_dC);
       /* Only a pack that is actually on the link gets to move the installation's SOC */
-      if (pack_joined[i]) {
+      if (pack_joined[i] && !pack->status.off_dc_link) {
         lowest_soc = MIN(lowest_soc, pack->status.real_soc);
         highest_soc = MAX(highest_soc, pack->status.real_soc);
       }
@@ -242,7 +255,7 @@ void update_aggregate_values() {
      window when that value does not fit the installation (LV). The chemistry decides rather
      than the window, because some integrations start on a deliberately wide window until they
      have counted their cells. Done after the loop, so the window is the installation's. */
-  agg.voltage_dV = datalayer.battery.status.voltage_dV;
+  agg.voltage_dV = link_voltage_dV();
   if (agg.voltage_dV == 0) {
     const uint16_t placeholder_dV = (datalayer.battery.info.chemistry == battery_chemistry_enum::LFP)
                                         ? PLACEHOLDER_LINK_VOLTAGE_LFP_DV
@@ -263,6 +276,9 @@ void update_aggregate_values() {
      does stop, which reporting the emptiest pack alone would never do. At 100% on the fullest
      pack the blend has handed over completely. A single pack has lowest == highest, so this is
      its own SOC either way. */
+  if (lowest_soc > highest_soc) {  // no pack on the link at all
+    lowest_soc = highest_soc = datalayer.battery.status.real_soc;
+  }
   if (highest_soc >= SOC_BLEND_START_PPTT) {
     uint32_t blend = (uint32_t)(highest_soc - SOC_BLEND_START_PPTT);
     uint32_t spread = (highest_soc > lowest_soc) ? (uint32_t)(highest_soc - lowest_soc) : 0u;
@@ -456,20 +472,27 @@ void combine_pack_limits() {
   }
   DATALAYER_AGGREGATE_TYPE& agg = datalayer.aggregate;
 
-  const DATALAYER_BATTERY_TYPE* joined[3] = {&datalayer.battery, nullptr, nullptr};  // Pack 1 is always on the link
+  /* A pack deliberately taken off the link is left out like one that has not joined it */
+  const DATALAYER_BATTERY_TYPE* joined[3] = {nullptr, nullptr, nullptr};
   uint8_t pack_index[3] = {0, 0, 0};
-  uint8_t count = 1;
-  if (battery2 && datalayer.system.status.battery2_allowed_contactor_closing) {
+  uint8_t count = 0;
+  if (!datalayer.battery.status.off_dc_link) {
+    joined[count++] = &datalayer.battery;
+  }
+  if (battery2 && datalayer.system.status.battery2_allowed_contactor_closing &&
+      !datalayer.battery2.status.off_dc_link) {
     pack_index[count] = 1;
     joined[count++] = &datalayer.battery2;
   }
-  if (battery3 && datalayer.system.status.battery3_allowed_contactor_closing) {
+  if (battery3 && datalayer.system.status.battery3_allowed_contactor_closing &&
+      !datalayer.battery3.status.off_dc_link) {
     pack_index[count] = 2;
     joined[count++] = &datalayer.battery3;
   }
 
-  uint32_t lowest_charge_W = UINT32_MAX;
-  uint32_t lowest_discharge_W = UINT32_MAX;
+  // With no pack on the link there is nothing to charge or discharge
+  uint32_t lowest_charge_W = count ? UINT32_MAX : 0;
+  uint32_t lowest_discharge_W = count ? UINT32_MAX : 0;
   for (uint8_t i = 0; i < count; i++) {
     lowest_charge_W = MIN(lowest_charge_W, joined[i]->status.max_charge_power_W);
     lowest_discharge_W = MIN(lowest_discharge_W, joined[i]->status.max_discharge_power_W);
@@ -499,17 +522,26 @@ void update_aggregate_limits() {
   DATALAYER_AGGREGATE_TYPE& agg = datalayer.aggregate;
 
   if (!parallel_headroom_tracking_active()) {
-    agg.max_charge_power_W = datalayer.battery.status.max_charge_power_W;
-    agg.max_discharge_power_W = datalayer.battery.status.max_discharge_power_W;
+    /* Joined packs only, and not one deliberately taken off the link. With no pack on the link
+       there is nothing to charge or discharge. */
+    const DATALAYER_BATTERY_TYPE* packs[3] = {
+        &datalayer.battery,
+        (battery2 && datalayer.system.status.battery2_allowed_contactor_closing) ? &datalayer.battery2 : nullptr,
+        (battery3 && datalayer.system.status.battery3_allowed_contactor_closing) ? &datalayer.battery3 : nullptr};
+    bool on_link = false;
+    agg.max_charge_power_W = agg.max_discharge_power_W = UINT32_MAX;
     agg.max_charge_current_dA = datalayer.battery.status.max_charge_current_dA;
     agg.max_discharge_current_dA = datalayer.battery.status.max_discharge_current_dA;
-    if (battery2 && datalayer.system.status.battery2_allowed_contactor_closing) {
-      agg.max_charge_power_W = MIN(agg.max_charge_power_W, datalayer.battery2.status.max_charge_power_W);
-      agg.max_discharge_power_W = MIN(agg.max_discharge_power_W, datalayer.battery2.status.max_discharge_power_W);
+    for (const auto* pack : packs) {
+      if (!pack || pack->status.off_dc_link) {
+        continue;
+      }
+      on_link = true;
+      agg.max_charge_power_W = MIN(agg.max_charge_power_W, pack->status.max_charge_power_W);
+      agg.max_discharge_power_W = MIN(agg.max_discharge_power_W, pack->status.max_discharge_power_W);
     }
-    if (battery3 && datalayer.system.status.battery3_allowed_contactor_closing) {
-      agg.max_charge_power_W = MIN(agg.max_charge_power_W, datalayer.battery3.status.max_charge_power_W);
-      agg.max_discharge_power_W = MIN(agg.max_discharge_power_W, datalayer.battery3.status.max_discharge_power_W);
+    if (!on_link) {
+      agg.max_charge_power_W = agg.max_discharge_power_W = 0;
     }
   }
 

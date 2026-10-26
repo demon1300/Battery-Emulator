@@ -929,7 +929,7 @@ class DataLayerExtended {
       data.auto_calibrate_soc_drift_percent = 5;
       data.native_termination_enabled = true;
       data.balancing_enabled = false;
-      data.balancing_hold_minutes = 30;
+      data.balancing_hold_minutes = 5;
     };
     initBydAtto3(bydAtto3);
     initBydAtto3(bydAtto3_2);

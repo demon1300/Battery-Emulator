@@ -3,6 +3,7 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/hal/hal.h"
 #include "../devboard/utils/logging.h"
+#include "BYD-ATTO-3-DUAL-PACK.h"
 #include "CanBattery.h"
 #include "RS485Battery.h"
 
@@ -661,6 +662,9 @@ void setup_battery() {
     if (battery2) {
       battery2->battery_index = 2;
       battery2->setup();
+    }
+    if (battery2 && user_selected_battery_type == BatteryType::BydAtto3) {
+      byd_dual_pack.configure(static_cast<BydAttoBattery*>(battery), static_cast<BydAttoBattery*>(battery2));
     }
   }
 

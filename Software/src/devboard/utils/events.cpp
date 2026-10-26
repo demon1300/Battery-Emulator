@@ -295,6 +295,7 @@ void init_events(void) {
   events.entries[EVENT_GPIO_CONFLICT].level = EVENT_LEVEL_ERROR;
   events.entries[EVENT_GPIO_NOT_DEFINED].level = EVENT_LEVEL_ERROR;
   events.entries[EVENT_INVERTER_REBOOT_DECLINED].level = EVENT_LEVEL_WARNING;
+  events.entries[EVENT_BYD_BANK_COORD_BLOCKED].level = EVENT_LEVEL_WARNING;
 }
 
 void set_event(EVENTS_ENUM_TYPE event, int16_t data) {
@@ -537,6 +538,9 @@ static String get_event_base_message(EVENTS_ENUM_TYPE event) {
              "pending open.";
     case EVENT_BYD_CONTACTOR_CLOSE_BLOCKED:
       return "Contactor close blocked. Data bits: 1 = equipment stop, 2 = inverter denied, 4 = system fault.";
+    case EVENT_BYD_BANK_COORD_BLOCKED:
+      return "Two-pack BYD coordination stopped the bank. See the bank state on battery 1 and use Recover once "
+             "the cause is cleared. Data: 1 telemetry, 2 configuration, 4 current, 5 voltage, 6 contactor, 7 disabled.";
     case EVENT_BATTERY_SOC_RESET_SUCCESS:
       return "SOC reset routine was successful.";
     case EVENT_BATTERY_SOC_RESET_FAIL:

@@ -7,6 +7,7 @@
 #include <vector>
 #include "../../battery/BATTERIES.h"
 #include "../../battery/BYD-ATTO-3-BALANCE-HTML.h"
+#include "../../battery/BYD-ATTO-3-DUAL-PACK.h"
 #include "../../battery/Battery.h"
 #ifndef SMALL_FLASH_DEVICE  // Chargers are left out of the small flash devices
 #include "../../charger/CHARGERS.h"
@@ -1096,6 +1097,12 @@ void init_webserver() {
   def_route_with_auth("/editBydAtto3BalancingEnabled", server, HTTP_GET, [](AsyncWebServerRequest* request) {
     if (request->hasParam("value")) {
       bool enabled = request->getParam("value")->value().toInt() != 0;
+      // With two packs this switch hands the contactors to the coordinator. Taking them back while a
+      // pack is open or moving would leave it for the driver to reclose blindly at the next boot.
+      if (!enabled && !byd_dual_pack.can_disable()) {
+        request->send(409, "text/plain", "Wait for both packs to be connected before turning balancing off");
+        return;
+      }
       datalayer_extended.bydAtto3.balancing_enabled = enabled;
       Preferences prefs;
       prefs.begin("batterySettings", false);
@@ -1105,11 +1112,20 @@ void init_webserver() {
     request->send(200, "text/plain", "OK");
   });
 
+  def_route_with_auth("/bydAtto3BankRecover", server, HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (!byd_dual_pack.recovery_available()) {
+      request->send(409, "text/plain", "No two-pack recovery is pending");
+      return;
+    }
+    byd_dual_pack.request_recovery();
+    request->send(202, "text/plain", "Recovery queued");
+  });
+
   // Save balancing hold duration to RAM + NVM
   def_route_with_auth("/editBydAtto3BalancingMinutes", server, HTTP_GET, [](AsyncWebServerRequest* request) {
     if (request->hasParam("value")) {
       int value = request->getParam("value")->value().toInt();
-      if (value >= 1 && value <= 1440) {
+      if (value >= 5 && value <= 1440) {  // under ~5 min the open does not arm balancing
         datalayer_extended.bydAtto3.balancing_hold_minutes = (uint16_t)value;
         Preferences prefs;
         prefs.begin("batterySettings", false);

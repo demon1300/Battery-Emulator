@@ -5,6 +5,7 @@
 #include "../datalayer/datalayer.h"
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/webserver/BatteryHtmlRenderer.h"
+#include "BYD-ATTO-3-DUAL-PACK.h"
 
 class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
  public:
@@ -236,20 +237,8 @@ class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
     // Native BMS termination. On by default. The battery only enters a charge session when it is not
     // reporting an insulation fault; the isolation-monitor-disable option (also on by default) normally
     // keeps that clear, so a pack out of a car does not need its case isolated from earth for this.
-    // Primary battery only - the inverter charge limit follows battery 1, so a session on a second
-    // battery could not stop the bank when it terminates.
-    if (s.length() > 0) {
-      content += "<hr>";
-      content += "<div style='max-width:560px;margin:16px auto;text-align:center;color:white'>";
-      // Why is the "bydnative2" entry of web_data/help/help.json, behind the heading's help button.
-      content +=
-          "<h4 data-h=bydnative2 style='margin:0 0 8px 0;color:white'>Native SOC calibration, charge termination "
-          "&amp; balancing</h4>";
-      content +=
-          "<div style='margin:0 0 10px;font-size:0.9em;color:#8b949e'>Not available on the second battery.</div>";
-      content += "</div>";
-      content += "<hr>";
-    } else {
+    // Every pack runs its own session. The settings are bank-wide, so their controls live on battery 1.
+    {
       const char* session_text = "Idle";
       const char* session_colour = "#8b949e";  // grey while nothing is running
       bool show_elapsed = false;
@@ -281,42 +270,46 @@ class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
 
       content += "<hr>";
       content += "<div style='max-width:560px;margin:16px auto;text-align:center;color:white'>";
-      // The panel's explanation is the "bydnative" entry of web_data/help/help.json.
+      // The panel's explanation is the "bydnative" (battery 2: "bydnative2") entry of web_data/help/help.json.
+      content += "<h4 data-h=bydnative";
+      content += s;
       content +=
-          "<h4 data-h=bydnative style='margin:0 0 8px 0;color:white'>Native SOC calibration, charge termination "
+          " style='margin:0 0 8px 0;color:white'>Native SOC calibration, charge termination "
           "&amp; balancing</h4>";
       content += panel_table;
 
-      content += "<tr>";
-      content += label_td;
-      content += "Enabled:</td>";
-      content += value_td;
-      content += "<input type='checkbox' id='nativeTerm" + s + "' ";
-      content += (byd_datalayer->native_termination_enabled ? "checked" : "");
-      content += " onchange='toggleNativeTermination" + s + "()'>";
-      content += "</td></tr>";
+      if (s.length() == 0) {
+        content += "<tr>";
+        content += label_td;
+        content += "Enabled:</td>";
+        content += value_td;
+        content += "<input type='checkbox' id='nativeTerm" + s + "' ";
+        content += (byd_datalayer->native_termination_enabled ? "checked" : "");
+        content += " onchange='toggleNativeTermination" + s + "()'>";
+        content += "</td></tr>";
 
-      content += "<tr>";
-      content += label_td;
-      content += "Balancing enabled:</td>";
-      content += value_td;
-      content += "<input type='checkbox' id='balancingEnabled' ";
-      content += (byd_datalayer->balancing_enabled ? "checked" : "");
-      content += " onchange='toggleBalancingEnabled()'>";
-      content += "</td></tr>";
+        content += "<tr>";
+        content += label_td;
+        content += "Balancing enabled:</td>";
+        content += value_td;
+        content += "<input type='checkbox' id='balancingEnabled' ";
+        content += (byd_datalayer->balancing_enabled ? "checked" : "");
+        content += " onchange='toggleBalancingEnabled()'>";
+        content += "</td></tr>";
 
-      content += "<tr>";
-      content += label_td;
-      content += "Hold for:</td>";
-      content += value_td;
-      content +=
-          "<input type='number' style='width:4.5em;margin:0;padding:1px 4px;vertical-align:middle' "
-          "id='balancingMinutes' value='";
-      content += String(byd_datalayer->balancing_hold_minutes);
-      content +=
-          "' min='1' max='1440'> min <button style='margin:0 0 0 8px;padding:2px 12px;vertical-align:middle' "
-          "onclick='setBalancingMinutes()'>Save</button>";
-      content += "</td></tr>";
+        content += "<tr>";
+        content += label_td;
+        content += "Hold for:</td>";
+        content += value_td;
+        content +=
+            "<input type='number' style='width:4.5em;margin:0;padding:1px 4px;vertical-align:middle' "
+            "id='balancingMinutes' value='";
+        content += String(byd_datalayer->balancing_hold_minutes);
+        content +=
+            "' min='5' max='1440'> min <button style='margin:0 0 0 8px;padding:2px 12px;vertical-align:middle' "
+            "onclick='setBalancingMinutes()'>Save</button>";
+        content += "</td></tr>";
+      }
 
       content += "<tr>";
       content += label_td;
@@ -432,6 +425,27 @@ class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
         content += "<span style='color:#8b949e'>None yet</span>";
       }
       content += "</td></tr>";
+
+      const bool bank = s.length() == 0 && byd_dual_pack.configured();
+      if (bank) {
+        content += "<tr>";
+        content += label_td;
+        content += "Two-pack bank:</td>";
+        content += value_td;
+        content += bank_state_text();
+        const char* why = bank_reason_text();
+        if (*why) {
+          content += "<span style='font-weight:normal;color:#8b949e'> (";
+          content += why;
+          content += ")</span>";
+        }
+        if (byd_dual_pack.recovery_available()) {
+          content +=
+              " <button style='margin:0 0 0 8px;padding:2px 12px;vertical-align:middle' "
+              "onclick='bankRecover()'>Recover</button>";
+        }
+        content += "</td></tr>";
+      }
 
       content += "</table>";
       content += "</div>";
@@ -725,7 +739,17 @@ class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
       content += "  var xhr=new XMLHttpRequest();";
       content += "  xhr.onload=editComplete;";
       content += "  xhr.onerror=editError;";
+      content +=
+          "  xhr.onload=function(){if(xhr.status==200){editComplete();}else{alert(xhr.responseText);"
+          "location.reload();}};";
       content += "  xhr.open('GET','/editBydAtto3BalancingEnabled?value='+enabled,true);";
+      content += "  xhr.send();";
+      content += "}";
+      content += "function bankRecover(){";
+      content += "  var xhr=new XMLHttpRequest();";
+      content += "  xhr.onload=function(){alert(xhr.responseText);location.reload();};";
+      content += "  xhr.onerror=editError;";
+      content += "  xhr.open('GET','/bydAtto3BankRecover',true);";
       content += "  xhr.send();";
       content += "}";
       content += "function setBalancingMinutes(){";
@@ -790,6 +814,56 @@ class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
 
  private:
   bool render_failed = false;
+
+  static const char* bank_state_text() {
+    switch (byd_dual_pack.get_state()) {
+      case BydDualPackCoordinator::State::Off:
+        return "Off (balancing disabled)";
+      case BydDualPackCoordinator::State::Starting:
+        return "Starting up";
+      case BydDualPackCoordinator::State::Parallel:
+        return "Both packs connected";
+      case BydDualPackCoordinator::State::Pausing:
+        return "Stopping current before opening a pack";
+      case BydDualPackCoordinator::State::Opening:
+        return "Opening a pack";
+      case BydDualPackCoordinator::State::FinishingOther:
+        return "One pack open, the other finishing";
+      case BydDualPackCoordinator::State::Settling:
+        return "Both packs open for the balancing hold";
+      case BydDualPackCoordinator::State::Rejoining:
+        return "Closing a pack";
+      case BydDualPackCoordinator::State::Converging:
+        return "One pack connected, the other waiting to rejoin";
+      case BydDualPackCoordinator::State::Complete:
+        return "Both packs finished and connected";
+      case BydDualPackCoordinator::State::Blocked:
+        return "Stopped";
+    }
+    return "Unknown";
+  }
+
+  static const char* bank_reason_text() {
+    switch (byd_dual_pack.get_reason()) {
+      case BydDualPackCoordinator::Reason::None:
+        return "";
+      case BydDualPackCoordinator::Reason::Telemetry:
+        return "waiting for fresh readings from both packs";
+      case BydDualPackCoordinator::Reason::Configuration:
+        return "needs matching packs on separate CAN buses and native termination on";
+      case BydDualPackCoordinator::Reason::Stop:
+        return "pause, fault, equipment stop or inverter permission";
+      case BydDualPackCoordinator::Reason::Current:
+        return "waiting for current to stop";
+      case BydDualPackCoordinator::Reason::Voltage:
+        return "pack voltages differ by more than 0.5 V";
+      case BydDualPackCoordinator::Reason::Contactor:
+        return "contactor feedback did not confirm";
+      case BydDualPackCoordinator::Reason::Disabled:
+        return "balancing turned off while a pack was open";
+    }
+    return "";
+  }
 
   void append_balance_time_html(CheckedHtml& out) const {
     out +=

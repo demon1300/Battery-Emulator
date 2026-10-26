@@ -59,6 +59,8 @@ struct BydCellBalanceChargeRecord {
 };
 
 class BydAttoBattery : public CanBattery {
+  friend class BydDualPackCoordinator;
+
  public:
   // Use this constructor for the second battery.
   BydAttoBattery(DATALAYER_BATTERY_TYPE* datalayer_ptr, DATALAYER_INFO_BYDATTO3* extended, CAN_Interface targetCan)
@@ -115,6 +117,10 @@ class BydAttoBattery : public CanBattery {
   DATALAYER_BATTERY_TYPE* datalayer_battery;
   DATALAYER_INFO_BYDATTO3* datalayer_bydatto;
   bool* allows_contactor_closing;
+  // Set by the dual-pack coordinator, which then owns this pack's contactors and session starts.
+  bool bank_managed = false;
+  bool bank_close_allowed = false;
+  bool bank_inhibit_session = false;
 
   // Ramp down settings that are used when SOC is estimated from voltage
   static const int RAMPDOWN_SOC = 100;  // SOC to start ramping down from. Value set here is scaled by 10 (100 = 10.0%)
@@ -452,8 +458,12 @@ class BydAttoBattery : public CanBattery {
   unsigned long closeConfirmStartMillis = 0;
   unsigned long lastCurrentSampleMillis = 0;
   unsigned long lastContactorFeedbackMillis = 0;  // 0 = no 0x344 received yet
-  bool closeConfirmPending = false;               // Close awaiting 0x344 confirmation
-  bool openTimeoutEventSent = false;              // Open-delay warning fired once per attempt
+  unsigned long lastVoltageSampleMillis = 0;
+  unsigned long lastCellSampleMillis = 0;
+  unsigned long lastPowerSampleMillis = 0;
+  unsigned long lastTemperatureSampleMillis = 0;
+  bool closeConfirmPending = false;   // Close awaiting 0x344 confirmation
+  bool openTimeoutEventSent = false;  // Open-delay warning fired once per attempt
   bool requestContactorOpen = false;
   bool requestContactorClose = false;
   bool previousContactorsAllowedClosed = false;  // Combined fault + equipment-stop + inverter-permission state

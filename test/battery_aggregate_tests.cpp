@@ -1261,4 +1261,43 @@ TEST_F(BatteryAggregateTest, UndecodedLvVoltageSendsMiddleOfDesignWindow) {
   EXPECT_EQ(datalayer.aggregate.voltage_dV, 490);
 }
 
+// A pack an integration has deliberately opened carries no current, so it must not hold the pack
+// still on the link at zero, nor supply the link voltage or the SOC.
+TEST_F(BatteryAggregateTest, OffLinkPackIsLeftOutOfTheLink) {
+  add_second_pack();
+  battery2_detected = true;
+  datalayer.battery_settings.max_user_set_charge_dA = 3000;
+  datalayer.battery_settings.max_user_set_discharge_dA = 3000;
+  datalayer.battery.status.voltage_dV = 4250;
+  datalayer.battery.status.real_soc = 3000;
+  datalayer.battery.status.max_charge_power_W = 0;
+  datalayer.battery.status.max_discharge_power_W = 0;
+  datalayer.battery2.status.voltage_dV = 4300;
+  datalayer.battery2.status.real_soc = 5000;
+  datalayer.battery2.status.max_charge_power_W = 8600;
+  datalayer.battery2.status.max_discharge_power_W = 4300;
+
+  update_aggregate_values();
+  update_aggregate_limits();
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0u);  // unset flag: upstream behaviour
+  EXPECT_EQ(datalayer.aggregate.real_soc, 3000);
+
+  datalayer.battery.status.off_dc_link = true;
+  update_aggregate_values();
+  update_aggregate_limits();
+  EXPECT_EQ(datalayer.aggregate.voltage_dV, 4300);
+  EXPECT_EQ(datalayer.aggregate.real_soc, 5000);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 8600u);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 4300u);
+  EXPECT_EQ(datalayer.aggregate.max_charge_current_dA, 200);  // at the on-link pack's 430.0 V
+
+  // With nothing on the link there is nothing to charge or discharge.
+  datalayer.battery2.status.off_dc_link = true;
+  update_aggregate_values();
+  update_aggregate_limits();
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0u);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0u);
+  EXPECT_EQ(datalayer.aggregate.real_soc, 3000);
+}
+
 }  // namespace

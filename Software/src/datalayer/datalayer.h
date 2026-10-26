@@ -194,6 +194,11 @@ struct DATALAYER_BATTERY_STATUS_TYPE {
   /** The pack's own BMS reports it completely discharged. See bms_reports_full */
   bool bms_reports_empty = false;
 
+  /** Set by an integration that has deliberately opened this pack while the others keep running.
+   * The pack carries no current, so it must not set the installation's limits, voltage or SOC.
+   * Never set for a pack that opened unexpectedly - its zero limits have to stop the bank. */
+  bool off_dc_link = false;
+
   /** All cell voltages currently measured in the pack, in mV.
    * Use with battery.info.number_of_cells to get valid data.
    */
