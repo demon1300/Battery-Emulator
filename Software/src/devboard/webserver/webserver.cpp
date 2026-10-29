@@ -1025,9 +1025,11 @@ void init_webserver() {
       "/updateUseScaledSOC", [](String value) { datalayer.battery_settings.soc_scaling_active = (value == "1"); },
       [](String value) { return value == "0" || value == "1"; });
 
-  // Route for enabling recovery mode charging
-  update_int_setting("/enableRecoveryMode",
-                     [](int value) { datalayer.battery_settings.user_requests_forced_charging_recovery_mode = value; });
+  // Route for enabling recovery mode charging. Never with two BYD packs (see BydDualPackCoordinator::apply_limits()):
+  // refused here, where it is set, so no request can land between the coordinator and the aggregate.
+  update_int_setting("/enableRecoveryMode", [](int value) {
+    datalayer.battery_settings.user_requests_forced_charging_recovery_mode = value && !byd_dual_pack.configured();
+  });
 
   // Route for editing SOCMax. Refused unless it leaves a usable window with the minimum
   update_string_setting(
@@ -1100,7 +1102,9 @@ void init_webserver() {
       // With two packs this switch hands the contactors to the coordinator. Taking them back while a
       // pack is open or moving would leave it for the driver to reclose blindly at the next boot.
       if (!enabled && !byd_dual_pack.can_disable()) {
-        request->send(409, "text/plain", "Wait for both packs to be connected before turning balancing off");
+        request->send(409, "text/plain",
+                      "Balancing can be turned off once both packs are reporting and either connected or within "
+                      "0.5 V of each other. To run without a pack, remove it in the battery settings.");
         return;
       }
       datalayer_extended.bydAtto3.balancing_enabled = enabled;
@@ -1124,14 +1128,13 @@ void init_webserver() {
   // Save balancing hold duration to RAM + NVM
   def_route_with_auth("/editBydAtto3BalancingMinutes", server, HTTP_GET, [](AsyncWebServerRequest* request) {
     if (request->hasParam("value")) {
-      int value = request->getParam("value")->value().toInt();
-      if (value >= 5 && value <= 1440) {  // under ~5 min the open does not arm balancing
-        datalayer_extended.bydAtto3.balancing_hold_minutes = (uint16_t)value;
-        Preferences prefs;
-        prefs.begin("batterySettings", false);
-        prefs.putUInt("BYDBALMIN", (uint16_t)value);
-        prefs.end();
-      }
+      // Under ~5 min the open does not arm balancing. Clamped as the NVM load does, so the page shows what is kept.
+      const uint16_t value = constrain(request->getParam("value")->value().toInt(), 5, 1440);
+      datalayer_extended.bydAtto3.balancing_hold_minutes = value;
+      Preferences prefs;
+      prefs.begin("batterySettings", false);
+      prefs.putUInt("BYDBALMIN", value);
+      prefs.end();
     }
     request->send(200, "text/plain", "OK");
   });

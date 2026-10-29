@@ -506,6 +506,20 @@ void combine_pack_limits() {
   agg.max_discharge_current_dA = datalayer.battery.status.max_discharge_current_dA;
 }
 
+DATALAYER_BATTERY_TYPE& lead_battery() {
+  DATALAYER_BATTERY_TYPE* joined[2] = {
+      (battery2 && datalayer.system.status.battery2_allowed_contactor_closing) ? &datalayer.battery2 : nullptr,
+      (battery3 && datalayer.system.status.battery3_allowed_contactor_closing) ? &datalayer.battery3 : nullptr};
+  if (datalayer.battery.status.off_dc_link) {
+    for (auto* pack : joined) {
+      if (pack && !pack->status.off_dc_link) {
+        return *pack;
+      }
+    }
+  }
+  return datalayer.battery;
+}
+
 /* The limits the inverter is finally told about.
  *
  * Runs last, after update_machineryprotection(), combine_pack_limits(), filter_charge_taper_soc()

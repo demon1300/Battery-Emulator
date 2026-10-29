@@ -44,8 +44,19 @@ class BydNativeTerminationTest : public testing::TestWithParam<int> {
   uint32_t now = 10000;
   bool feed[2] = {true, true};
   uint16_t voltage[2] = {4260, 4260};
-  uint8_t soc[2] = {80, 80};      // 0x444 byte 5, the BMS whole-percent SOC
-  bool full[2] = {false, false};  // the BMS has called the pack full
+  uint8_t soc[2] = {80, 80};                 // 0x444 byte 5, the BMS whole-percent SOC
+  bool full[2] = {false, false};             // the BMS has called the pack full
+  uint16_t bms_charge[2] = {1000, 1000};     // 0x345 allowed charge, 0.1 kW
+  uint16_t bms_discharge[2] = {1000, 1000};  // 0x345 allowed discharge, 0.1 kW
+  uint8_t temp_max[2] = {65, 65};            // 0x447 highest cell temperature, +40 offset
+  uint16_t soc_tenths[2] = {800, 800};       // 0x447 SOC in 0.1 %, the one the datalayer reports
+  bool run_safety = false;                   // also run update_machineryprotection() each tick
+  int values_every = 1;                      // ticks per values pass; 10 = the firmware's 1 s cadence
+  uint32_t tick_count = 0;
+  bool check_moves = false;  // fail if a contactor changes while the inverter is told anything but zero
+  bool last_closed[2] = {true, true};
+  int opens[2] = {0, 0};
+  bool bad438[2] = {false, false};  // 0x438 disagrees with 0x444, so the fine voltage reads 0
   bool model_contactors = false;
   uint32_t closing_since[2] = {};
   using BankState = BydDualPackCoordinator::State;
@@ -124,21 +135,25 @@ class BydNativeTerminationTest : public testing::TestWithParam<int> {
                                                       uint8_t(raw_current), uint8_t(raw_current >> 8), 99, soc[i]}));
     packs[i]->handle_incoming_can_frame(
         frame(0x446, {1, uint8_t(bottom[i]), uint8_t(bottom[i] >> 8), 0, 2, uint8_t(top[i]), uint8_t(top[i] >> 8)}));
-    packs[i]->handle_incoming_can_frame(frame(0x345, {0xE8, 0x03, 0xE8, 0x03, 1}));
-    packs[i]->handle_incoming_can_frame(frame(0x438, {0, 0, 0, 0, 0, uint8_t(voltage[i]), uint8_t(voltage[i] >> 8)}));
-    packs[i]->handle_incoming_can_frame(frame(0x447, {1, 65, 2, 65, 0x20, 0x03, 65}));
-    packs[i]->update_values();
+    packs[i]->handle_incoming_can_frame(frame(0x345, {uint8_t(bms_discharge[i]), uint8_t(bms_discharge[i] >> 8),
+                                                      uint8_t(bms_charge[i]), uint8_t(bms_charge[i] >> 8), 1}));
+    const uint16_t v438 = bad438[i] ? voltage[i] + 200 : voltage[i];
+    packs[i]->handle_incoming_can_frame(frame(0x438, {0, 0, 0, 0, 0, uint8_t(v438), uint8_t(v438 >> 8)}));
+    packs[i]->handle_incoming_can_frame(
+        frame(0x447, {1, 65, 2, temp_max[i], uint8_t(soc_tenths[i]), uint8_t(soc_tenths[i] >> 8), 65}));
   }
 
   void tick() {
     now += 100;
     set_millis64(now);
     clear_transmitted_frames();
+    const bool values = (++tick_count % values_every) == 0;
     for (int i = 0; i < 2; ++i)
       telemetry(i);
     for (int i = 0; i < 2; ++i) {
       packs[i]->transmit_can(now);
-      packs[i]->update_values();
+      if (values)
+        packs[i]->update_values();
       // A feedback model, not a claim about real BMS timing or contactor behaviour.
       if (model_contactors) {
         if (extended[i]->contactor_control_state == 5)
@@ -152,9 +167,25 @@ class BydNativeTerminationTest : public testing::TestWithParam<int> {
         }
       }
     }
-    check_parallel_battery_safety(2);  // as Software.cpp runs it after battery 2's values
-    update_aggregate_values();
-    update_aggregate_limits();  // what the inverter is told
+    if (values) {  // in Software.cpp's order
+      check_parallel_battery_safety(2);
+      update_aggregate_values();  // the end of update_calculated_values()
+      if (run_safety)
+        update_machineryprotection(now);
+      update_aggregate_limits();  // what the inverter is told
+    }
+    for (int i = 0; i < 2; ++i) {
+      const bool is_closed = mode[i] & 0x80;
+      if (is_closed == last_closed[i])
+        continue;
+      last_closed[i] = is_closed;
+      if (!is_closed)
+        ++opens[i];
+      if (check_moves) {
+        EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0) << "pack " << i << " moved under charge, t=" << now;
+        EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0) << "pack " << i << " moved under discharge, t=" << now;
+      }
+    }
   }
 
   void run_for(uint32_t duration) {
@@ -179,7 +210,8 @@ class BydNativeTerminationTest : public testing::TestWithParam<int> {
   // the finished verdict in the same 0x344 frame.
   void terminate(int i) {
     top[i] = 3745;
-    tick();  // charging into the band, the BMS still reporting it is charging
+    tick();                     // charging into the band, the BMS still reporting it is charging
+    packs[i]->update_values();  // on a real charge the band reading reached the datalayer minutes ago
     packs[i]->handle_incoming_can_frame(frame(0x347, {0, 0x16}));  // the Atto counts down through 0x16
     packs[i]->handle_incoming_can_frame(frame(0x345, {0xE8, 0x03, 0xE8, 0x03, 0}));
     packs[i]->handle_incoming_can_frame(frame(0x347, {0, 0}));
@@ -360,6 +392,30 @@ TEST_P(BydNativeTerminationTest, StaleDischargeCannotRearmACompletedPack) {
   EXPECT_EQ(data[done]->status.max_charge_power_W, 0);
   run_for(2000);
   EXPECT_GT(data[done]->status.max_charge_power_W, 0);
+}
+
+// Turning balancing on while a driver is still precharging on its own must not let that close finish
+// without the bank's checks: the bank cancels it and closes the packs itself.
+TEST_F(BydNativeTerminationTest, TurningBalancingOnCancelsAnUnmanagedCloseInProgress) {
+  datalayer.battery_settings.soc_scaling_active = false;
+  model_contactors = true;
+  current[0] = current[1] = 0;
+  run_for(5000);
+  ASSERT_EQ(byd_dual_pack.get_state(), BankState::Off);
+  datalayer.system.status.inverter_allows_contactor_closing = false;
+  run_for(15000);
+  ASSERT_FALSE(mode[0] & 0x80);
+  ASSERT_FALSE(mode[1] & 0x80);
+  datalayer.system.status.inverter_allows_contactor_closing = true;
+  tick();
+  ASSERT_EQ(extended[1]->contactor_control_state, 0);  // its own driver is precharging it
+  extended[0]->balancing_enabled = true;
+  tick();
+  EXPECT_EQ(extended[1]->contactor_control_state, 4);
+  EXPECT_FALSE(mode[1] & 0x80);
+  for (int k = 0; k < 1500 && byd_dual_pack.get_state() != BankState::Parallel; ++k)
+    tick();
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Parallel);
 }
 
 class BydCoordinatedTest : public BydNativeTerminationTest {
@@ -559,7 +615,9 @@ TEST_F(BydCoordinatedTest, StaleIsolatedPackStopsBankAndCannotBeManuallyClosed) 
   ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
   feed[0] = false;
   run_for(4000);
-  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Blocked);
+  // Nothing is moving, so the bank waits for fresh readings rather than latching off.
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::FinishingOther);
+  EXPECT_EQ(byd_dual_pack.get_reason(), BydDualPackCoordinator::Reason::Telemetry);
   EXPECT_FALSE(data[0]->status.off_dc_link);  // stale: back in the aggregate, where it stops the bank
   packs[0]->request_close_contactors();
   run_for(3000);
@@ -709,6 +767,41 @@ TEST_F(BydCoordinatedTest, ConnectedPackRunsTheHouseUntilItCanRejoin) {
   EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0);
 }
 
+// A connected pack that sags into the rejoin window under load springs back out once power stops.
+// The window holds rather than toggling the inverter, then the house runs before the next try.
+TEST_F(BydCoordinatedTest, TheRejoinWindowHoldsRatherThanBouncing) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Settling));
+  voltage[1] = 4280;  // the last pack to finish sits above its isolated peer
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Converging));
+  current[1] = -30;
+  run_for(2000);
+  ASSERT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+  voltage[1] = voltage[0];  // the evening load pulls it into the window
+  tick();
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+  current[1] = 0;
+  voltage[1] = voltage[0] + 20;  // and with the load gone it springs back out
+  run_for(25000);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);  // held, not toggled
+  run_for(6000);
+  EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0);  // the window ended unmatched
+  current[1] = -30;
+  voltage[1] = voltage[0];
+  run_for(60000);
+  EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0);  // no retry yet
+  EXPECT_EQ(byd_dual_pack.get_reason(), BydDualPackCoordinator::Reason::Retry);
+  EXPECT_FALSE(mode[0] & 0x80);
+  run_for(60000);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);  // the next try
+  current[1] = 0;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Parallel));
+  EXPECT_TRUE(mode[0] & 0x80);
+}
+
 TEST_F(BydCoordinatedTest, PermissionLossDuringRejoinCanRecoverWithoutBypassingPrecharge) {
   mode[0] = mode[1] = 0;
   current[0] = current[1] = 0;
@@ -742,7 +835,535 @@ TEST_F(BydCoordinatedTest, SocWindowLeavesTheBankRunning) {
   EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0);
 }
 
+// Precharge into a discharged DC link draws current through the closing pack. That is the close
+// working, not a reason to abandon it.
+TEST_F(BydCoordinatedTest, PrechargeCurrentDoesNotAbortABootClose) {
+  mode[0] = mode[1] = 0;
+  current[0] = current[1] = 0;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Rejoining));
+  for (int k = 0; k < 50; ++k) {  // pack 0 closes first at equal voltages
+    current[0] = (mode[0] & 0x80) ? 0 : 30;
+    tick();
+  }
+  EXPECT_NE(byd_dual_pack.get_state(), BankState::Blocked);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Parallel));
+}
+
+// Closing within 0.5 V still lets a little current circulate as the two settle. That is the join
+// succeeding, so it must not be read as current that forbids the move.
+TEST_F(BydCoordinatedTest, EqualisationCurrentAfterARejoinCloseIsNotAFault) {
+  mode[1] = 0;
+  current[0] = current[1] = 0;
+  voltage[1] = 4258;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Rejoining));
+  for (int k = 0; k < 50; ++k) {
+    if (mode[1] & 0x80) {
+      current[0] = 20;
+      current[1] = -20;
+    }
+    tick();
+  }
+  EXPECT_NE(byd_dual_pack.get_state(), BankState::Blocked);
+  current[0] = current[1] = 0;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Parallel));
+}
+
+// A pack that was opened and closed again sits with an idle session. Recover after an early block
+// must still be able to open it for the hold it never finished.
+TEST_F(BydCoordinatedTest, RecoverAfterAnEarlyBlockFinishesTheCycle) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  mode[1] = 0;  // the connected pack blips open
+  tick();
+  mode[1] = 0x84;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Blocked, 5000));
+  byd_dual_pack.request_recovery();
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther, 60000));
+  EXPECT_FALSE(mode[0] & 0x80);
+  // The blip ended pack 1's session; with charge on offer again it starts a new one and finishes.
+  current[1] = 50;
+  for (uint32_t t = 0; t < 60000 && extended[1]->charge_session_state != 2; t += 100)
+    tick();
+  ASSERT_EQ(extended[1]->charge_session_state, 2);
+  mode[1] = 0x85;
+  tick();
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Complete, 400000));
+}
+
+// The BMS can open its own contactors (a fault, HVIL) while its driver still thinks it is running.
+// After Recover the coordinator must be able to close that pack again.
+TEST_F(BydCoordinatedTest, APackTheBmsOpenedItselfCanRejoinAfterRecover) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  current[0] = current[1] = 0;
+  mode[1] = 0;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Blocked, 5000));
+  EXPECT_EQ(byd_dual_pack.get_reason(), BydDualPackCoordinator::Reason::Contactor);
+  byd_dual_pack.request_recovery();
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Parallel, 60000));
+  EXPECT_TRUE(mode[1] & 0x80);
+}
+
+// A few seconds without a frame stops all power, but with nothing moving it must not leave the bank
+// off until someone presses Recover.
+TEST_F(BydCoordinatedTest, ATelemetryGapStopsPowerButDoesNotLatchTheBankOff) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  feed[1] = false;
+  run_for(3500);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+  EXPECT_NE(byd_dual_pack.get_state(), BankState::Blocked);
+  feed[1] = true;
+  run_for(2000);
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Parallel);
+  EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+}
+
+// Quiet time counted before a gap cannot authorise a close on the first fresh reading after it.
+TEST_F(BydCoordinatedTest, AGapInTheRejoinWindowRestartsTheQuietCount) {
+  mode[1] = 0;
+  current[0] = current[1] = 0;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Converging));
+  run_for(1000);
+  feed[0] = feed[1] = false;  // goes stale 3 s in, before the 5 s of quiet are reached
+  run_for(5000);
+  feed[0] = feed[1] = true;
+  run_for(1000);
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Converging);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Rejoining, 10000));
+}
+
+// A pause does not open anything. A pack that finished just before it must still be taken off
+// afterwards, or its zero charge limit holds the other pack at zero (#2940).
+TEST_F(BydCoordinatedTest, APauseJustAfterATerminationStillOpensThatPack) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Pausing));  // the bank has seen the termination
+  opens[0] = opens[1] = 0;
+  emulator_pause_request_ON = true;
+  run_for(10000);
+  emulator_pause_request_ON = false;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  EXPECT_FALSE(mode[0] & 0x80);
+  EXPECT_EQ(byd_dual_pack.completed_packs(), 1);
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Complete, 400000));
+  EXPECT_EQ(opens[0], 1);
+  EXPECT_EQ(opens[1], 1);
+}
+
+// Pausing the bank to open the finished pack also stops current into the other, and its BMS may
+// clear its charge flag. That interruption was ours, so its session must not sit out a 15 min backoff.
+TEST_F(BydCoordinatedTest, TheOtherPackResumesChargingSoonAfterTheFirstOpens) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  mode[1] = 0x84;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  current[1] = 50;
+  run_for(40000);
+  EXPECT_EQ(extended[1]->charge_session_state, 2);
+  mode[1] = 0x85;
+  tick();
+  EXPECT_EQ(extended[1]->charge_session_state, 3);  // delivering, not merely requested
+}
+
+// A pack never heard from is not proof it is gone either: running without it is a battery setting.
+TEST_F(BydCoordinatedTest, BalancingStaysOnWhileAPackHasNeverReported) {
+  feed[1] = false;
+  run_for(65000);
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Starting);
+  EXPECT_FALSE(byd_dual_pack.can_disable());
+}
+
+// Nor do the last readings from a pack gone quiet: closed packs are handed back only on fresh feedback.
+TEST_F(BydCoordinatedTest, StaleFeedbackCannotHandBackClosedPacks) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  ASSERT_TRUE(byd_dual_pack.can_disable());
+  feed[1] = false;
+  run_for(4000);
+  EXPECT_FALSE(byd_dual_pack.can_disable());
+  feed[1] = true;
+  run_for(1000);
+  EXPECT_TRUE(byd_dual_pack.can_disable());
+}
+
+// With two BYD packs forced recovery is off, balancing or not.
+TEST_F(BydNativeTerminationTest, ForcedRecoveryIsOffWithTwoBydPacks) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  ASSERT_EQ(byd_dual_pack.get_state(), BankState::Off);
+  datalayer.battery_settings.user_requests_forced_charging_recovery_mode = true;
+  tick();
+  EXPECT_FALSE(datalayer.battery_settings.user_requests_forced_charging_recovery_mode);
+}
+
+// Forced recovery replaces the packs' limits, but with neither pack on the link there is nothing to charge.
+TEST_F(BydCoordinatedTest, ForcedRecoveryCannotOfferPowerWithNoPackOnTheLink) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Settling));
+  datalayer.battery_settings.user_requests_forced_charging_recovery_mode = true;
+  tick();
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  datalayer.battery_settings.user_requests_forced_charging_recovery_mode = false;
+}
+
+// The 32-bit millis() rolls over every 49.7 days; a cycle across it must still complete.
+TEST_F(BydCoordinatedTest, AFullCycleAcrossTheMillisWrap) {
+  now = 0xFFFFFFFFu - 40000u;
+  set_millis64(now);
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Complete, 400000));
+  EXPECT_EQ(byd_dual_pack.held_packs(), 3);
+}
+
+TEST_F(BydCoordinatedTest, BothPacksFinishingTogetherStillCycleBoth) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Complete, 400000));
+  EXPECT_EQ(byd_dual_pack.held_packs(), 3);
+  EXPECT_TRUE(mode[0] & 0x80);
+  EXPECT_TRUE(mode[1] & 0x80);
+}
+
+// A stop while the second pack is holding must not leave the bank re-isolating a pack every minute:
+// the cycle finishes with each pack opened once more at most.
+TEST_F(BydCoordinatedTest, AStopDuringTheSecondHoldStillCompletesTheCycle) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  run_for(62000);  // pack 0 has served its hold
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Settling));
+  run_for(20000);  // pack 1 is part-way through its own
+  datalayer.system.status.inverter_allows_contactor_closing = false;
+  run_for(3000);
+  datalayer.system.status.inverter_allows_contactor_closing = true;
+  opens[0] = opens[1] = 0;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Complete, 400000));
+  EXPECT_EQ(byd_dual_pack.held_packs(), 3);
+  EXPECT_LE(opens[0], 1);
+  EXPECT_LE(opens[1], 1);
+}
+
+// Handing the contactors back while both packs are open and apart would let their drivers close both
+// blind when a stop releases, or at the next boot.
+TEST_F(BydCoordinatedTest, BalancingCannotBeHandedBackWithOpenPacksApart) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  voltage[0] = 4240;  // the isolated pack has drifted 2 V below
+  current[0] = current[1] = 0;
+  datalayer.system.info.equipment_stop_active = true;
+  run_for(15000);  // the stop opens the connected pack too
+  ASSERT_FALSE(mode[0] & 0x80);
+  ASSERT_FALSE(mode[1] & 0x80);
+  EXPECT_FALSE(byd_dual_pack.can_disable());
+  voltage[0] = voltage[1];  // within the rejoin window, closing both is no worse than a rejoin
+  tick();
+  EXPECT_TRUE(byd_dual_pack.can_disable());
+  bad438[0] = bad438[1] = true;  // two unread voltages are not a match
+  tick();
+  EXPECT_FALSE(byd_dual_pack.can_disable());
+  datalayer.system.info.equipment_stop_active = false;
+}
+
+// The firmware computes values once a second while the coordinator acts every few milliseconds. Across
+// a whole cycle at that cadence, no contactor may change while the inverter is told anything but zero.
+TEST_P(BydCoordinatedTest, NoContactorMovesWhileTheInverterIsToldPowerAtRealCadence) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  values_every = 10;
+  check_moves = true;
+  const int first = GetParam(), second = 1 - first;
+  finish(first);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  run_for(62000);
+  finish(second);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Complete, 400000));
+  EXPECT_EQ(opens[0], 1);
+  EXPECT_EQ(opens[1], 1);
+}
+
+// Two packs wired together cannot read 1.5 V apart for 10 s. If they do, a reading is wrong: the
+// bank stops, rather than parallel safety dropping pack 2's limits while it is still connected.
+TEST_F(BydCoordinatedTest, ConnectedPacksReadingApartStopTheBank) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  ASSERT_EQ(byd_dual_pack.get_state(), BankState::Parallel);
+  voltage[1] = voltage[0] + 30;
+  run_for(5000);
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Blocked);
+  EXPECT_EQ(byd_dual_pack.get_reason(), BydDualPackCoordinator::Reason::Voltage);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+}
+
+// Nor while either pack is apart: the recovery current would all go through the one left connected,
+// which goes on with exactly the limits it had.
+TEST_P(BydCoordinatedTest, ForcedRecoveryCannotReplaceTheLimitsWhileAPackIsApart) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(GetParam());
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  run_for(2000);
+  const uint32_t charge_W = datalayer.aggregate.max_charge_power_W;
+  const uint16_t charge_dA = datalayer.aggregate.max_charge_current_dA;
+  datalayer.battery_settings.user_requests_forced_charging_recovery_mode = true;
+  tick();
+  EXPECT_FALSE(datalayer.battery_settings.user_requests_forced_charging_recovery_mode);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, charge_W);
+  EXPECT_EQ(datalayer.aggregate.max_charge_current_dA, charge_dA);
+}
+
+// The first inverter update after two connected packs read apart already holds power at zero, rather
+// than only once parallel safety has run out its 10 s and the bank has stopped.
+TEST_F(BydCoordinatedTest, PowerStopsOnTheFirstUpdateThatReadsThePacksApart) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  values_every = 10;  // the firmware's 1 s values pass from here
+  ASSERT_EQ(byd_dual_pack.get_state(), BankState::Parallel);
+  ASSERT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+  voltage[1] = voltage[0] + 30;
+  for (int k = 0; k < 10; ++k)
+    tick();  // one values pass
+  for (int k = 0; k < 150; ++k) {
+    ASSERT_EQ(datalayer.aggregate.max_charge_power_W, 0) << "tick " << k;
+    ASSERT_EQ(datalayer.aggregate.max_discharge_power_W, 0) << "tick " << k;
+    tick();
+  }
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Blocked);
+}
+
+// Silence does not prove a pack is gone, so open packs that are apart are never handed back to drivers
+// that would close them blind, however long one has been quiet.
+TEST_F(BydCoordinatedTest, ASilentPackNeverHandsBackPacksThatAreApart) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  voltage[0] = 4240;
+  current[0] = current[1] = 0;
+  datalayer.system.info.equipment_stop_active = true;
+  run_for(15000);
+  ASSERT_FALSE(mode[0] & 0x80);
+  ASSERT_FALSE(mode[1] & 0x80);
+  ASSERT_FALSE(byd_dual_pack.can_disable());
+  feed[0] = false;
+  run_for(65000);
+  EXPECT_FALSE(byd_dual_pack.can_disable());
+  datalayer.system.info.equipment_stop_active = false;
+}
+
+// An equipment stop already active at boot opens a pack that is still closed, as it would a single
+// pack, and the bank starts normally once it clears.
+TEST_F(BydCoordinatedTest, AStopActiveAtBootOpensAPackStillClosed) {
+  datalayer.system.info.equipment_stop_active = true;
+  current[0] = current[1] = 0;
+  run_for(15000);
+  EXPECT_FALSE(mode[0] & 0x80);
+  EXPECT_FALSE(mode[1] & 0x80);
+  datalayer.system.info.equipment_stop_active = false;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Parallel));
+}
+
+// ---- The QA safety checklist, held per pack in every coordinator state ----
+
+class BydBankSafetyTest : public BydCoordinatedTest {
+ protected:
+  void SetUp() override {
+    BydCoordinatedTest::SetUp();
+    battery_detected = true;
+    datalayer.system.info.CPU_free_heap = 200000;
+  }
+  // A FAULT stops all power at once, opens every pack, closes none while it lasts, and the bank comes
+  // back by itself once it clears. It is raised the way the firmware raises one, by an ERROR event:
+  // the status is recomputed from the active events every time any event is set.
+  void expect_fault_holds_the_bank() {
+    set_event(EVENT_BATTERY_OVERHEAT, 600);
+    ASSERT_EQ(datalayer.system.status.system_status, FAULT);
+    current[0] = current[1] = 0;  // the inverter follows the zero limits
+    tick();
+    EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+    EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+    const bool was_open[2] = {!(mode[0] & 0x80), !(mode[1] & 0x80)};
+    for (int k = 0; k < 150; ++k) {
+      tick();
+      ASSERT_EQ(datalayer.aggregate.max_charge_power_W, 0) << "tick " << k;
+      ASSERT_EQ(datalayer.aggregate.max_discharge_power_W, 0) << "tick " << k;
+      for (int i = 0; i < 2; ++i) {
+        ASSERT_NE(extended[i]->contactor_control_state, 0) << "pack " << i << " closing during a FAULT";
+        if (was_open[i])
+          ASSERT_FALSE(mode[i] & 0x80) << "pack " << i << " closed during a FAULT";
+      }
+    }
+    EXPECT_FALSE(mode[0] & 0x80);
+    EXPECT_FALSE(mode[1] & 0x80);
+    clear_event(EVENT_BATTERY_OVERHEAT);
+    ASSERT_NE(datalayer.system.status.system_status, FAULT);
+    for (uint32_t t = 0; t < 120000 && !(datalayer.aggregate.max_discharge_power_W > 0); t += 100)
+      tick();
+    EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0) << "bank did not come back after the FAULT";
+    EXPECT_NE(byd_dual_pack.get_state(), BankState::Blocked);
+  }
+};
+
+// While pack 1 is off the link, pack 2 carries the installation alone and gets the installation-wide
+// limits a single pack gets: the full and empty SOC, and the user's voltage limits read on the link.
+TEST_F(BydBankSafetyTest, ThePackCarryingTheLinkAloneGetsTheInstallationLimits) {
+  run_safety = true;
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  run_for(2000);
+  ASSERT_GT(datalayer.aggregate.max_charge_power_W, 0);
+  ASSERT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+  soc_tenths[1] = 1000;
+  run_for(1000);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  soc_tenths[1] = 0;
+  run_for(1000);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+  soc_tenths[1] = 900;
+  run_for(1000);
+  ASSERT_GT(datalayer.aggregate.max_charge_power_W, 0);
+  ASSERT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+  voltage[0] = 4200;  // the open pack's own stack, far from both limits
+  auto& settings = datalayer.battery_settings;
+  settings.user_set_voltage_limits_active = true;
+  settings.max_user_set_charge_voltage_dV = voltage[1] - 10;
+  settings.max_user_set_discharge_voltage_dV = 3000;
+  run_for(1000);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+  settings.max_user_set_charge_voltage_dV = 4500;
+  settings.max_user_set_discharge_voltage_dV = voltage[1] + 10;
+  run_for(1000);
+  EXPECT_GT(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+  settings.max_user_set_discharge_voltage_dV = 3000;  // release both latches before leaving
+  run_for(1000);
+  settings.user_set_voltage_limits_active = false;
+}
+
+TEST_F(BydBankSafetyTest, FaultWithBothPacksConnected) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  expect_fault_holds_the_bank();
+}
+
+TEST_F(BydBankSafetyTest, FaultWithOnePackOpenForItsHold) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  expect_fault_holds_the_bank();
+}
+
+TEST_F(BydBankSafetyTest, FaultWithBothPacksOpen) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  finish(1);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Settling));
+  expect_fault_holds_the_bank();
+}
+
+TEST_F(BydBankSafetyTest, FaultWhileWaitingToRejoin) {
+  mode[1] = 0;
+  current[0] = current[1] = 0;
+  voltage[1] = 4240;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Converging));
+  expect_fault_holds_the_bank();
+}
+
+TEST_F(BydBankSafetyTest, FaultInTheMiddleOfAClose) {
+  mode[0] = mode[1] = 0;
+  current[0] = current[1] = 0;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Rejoining));
+  expect_fault_holds_the_bank();
+}
+
+// The battery saying 0 A allowed stops power that way while one pack carries the house alone. (A
+// charging native session deliberately overrides only the charge advisory, which collapses early.)
+TEST_F(BydBankSafetyTest, ABmsZeroLimitOnTheConnectedPackStopsTheBank) {
+  mode[1] = 0;
+  current[0] = current[1] = 0;
+  voltage[1] = 4240;
+  ASSERT_NO_FATAL_FAILURE(until(BankState::Converging));
+  ASSERT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+  ASSERT_GT(datalayer.aggregate.max_charge_power_W, 0);
+  bms_discharge[0] = 0;
+  run_for(1000);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+  bms_discharge[0] = 1000;
+  bms_charge[0] = 0;
+  run_for(1000);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+}
+
+// The safety layer still holds each pack to its own cell limits while the coordinator runs it.
+TEST_F(BydBankSafetyTest, CellLimitsOnTheConnectedPackStillStopTheBank) {
+  run_safety = true;
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  top[1] = data[1]->info.max_cell_voltage_mV + 10;
+  run_for(2000);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_NE(datalayer.system.status.system_status, FAULT);
+  top[1] = 3600;
+  bottom[1] = data[1]->info.min_cell_voltage_mV - 10;
+  run_for(2000);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+}
+
+// A critical cell on the pack that is open for balancing is not hidden by it being off the link.
+TEST_F(BydBankSafetyTest, ACriticalCellOnTheOpenPackStillFaultsTheBank) {
+  run_safety = true;
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  top[0] = data[0]->info.max_cell_voltage_mV + 150;
+  run_for(2000);
+  EXPECT_EQ(datalayer.system.status.system_status, FAULT);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+  current[1] = 0;
+  run_for(15000);
+  EXPECT_FALSE(mode[0] & 0x80);
+  EXPECT_FALSE(mode[1] & 0x80);
+}
+
+// An overheating pack faults the bank even while it is the one open for balancing.
+TEST_F(BydBankSafetyTest, AnOverheatingOpenPackFaultsTheBank) {
+  run_safety = true;
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  finish(0);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  temp_max[0] = 40 + 60;  // 60 degC
+  run_for(7000);
+  EXPECT_EQ(datalayer.system.status.system_status, FAULT);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(BothCoordinatedOrders, BydCoordinatedTest, testing::Values(0, 1));
+
+// ---- Single-pack regressions: a lone BYD pack must behave exactly as it did before ----
+
+// The two-pack frame-length check stays out of a lone pack's way: a short 0x344 still lands.
+TEST(BydSinglePackRegressionTest, AShortContactorFrameStillReachesALonePack) {
+  user_selected_second_battery = false;
+  datalayer_extended = DataLayerExtended();
+  BydAttoBattery pack;
+  pack.setup();
+  CAN_frame f = frame(0x344, {0x86, 0x41});
+  f.DLC = 2;
+  pack.handle_incoming_can_frame(f);
+  pack.update_values();
+  EXPECT_TRUE(datalayer_extended.bydAtto3.contactor_main_closed);
+  datalayer_extended = DataLayerExtended();
+}
 
 INSTANTIATE_TEST_SUITE_P(BothCompletionOrders, BydNativeTerminationTest, testing::Values(0, 1));
 

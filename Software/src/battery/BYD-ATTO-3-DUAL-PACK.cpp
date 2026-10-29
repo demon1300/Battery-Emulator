@@ -31,14 +31,20 @@ void BydDualPackCoordinator::configure(BydAttoBattery* first, BydAttoBattery* se
 bool BydDualPackCoordinator::can_disable() const {
   if (!owns_contactors())
     return true;
-  if (!configured() || (state != State::Parallel && state != State::Complete) || !fresh(millis()))
+  // Safe to hand back whenever no pack is deliberately open and no move is in flight: the drivers
+  // then hold exactly what the contactors are doing.
+  if (!configured() || opened)
     return false;
-  for (uint8_t i = 0; i < 2; ++i) {
-    if (!closed(i) || packs[i]->contactorState != BydAttoBattery::CONTACTORS_ACTIVE || packs[i]->requestContactorOpen ||
-        packs[i]->requestContactorClose)
+  for (auto* pack : packs) {
+    if (pack->requestContactorOpen || pack->requestContactorClose || pack->contactorOpenOptional ||
+        (pack->contactorState != BydAttoBattery::CONTACTORS_ACTIVE &&
+         pack->contactorState != BydAttoBattery::CONTACTORS_STANDBY))
       return false;
   }
-  return true;
+  // Open packs handed back are closed blind by their drivers (when a stop releases, or at the next
+  // boot), so only on fresh readings that show both closed or both matched. Silence proves nothing:
+  // a pack out of service is removed in the battery settings.
+  return fresh(millis()) && ((closed(0) && closed(1)) || matched());
 }
 
 bool BydDualPackCoordinator::closed(uint8_t i) const {
@@ -72,7 +78,19 @@ bool BydDualPackCoordinator::quiet() const {
 }
 
 bool BydDualPackCoordinator::matched() const {
-  return std::abs(int(packs[0]->battery_voltage_dV) - int(packs[1]->battery_voltage_dV)) <= REJOIN_DELTA_DV;
+  // An unread voltage is 0, and two of them are not a match.
+  return packs[0]->battery_voltage_dV && packs[1]->battery_voltage_dV &&
+         std::abs(int(packs[0]->battery_voltage_dV) - int(packs[1]->battery_voltage_dV)) <= REJOIN_DELTA_DV;
+}
+
+bool BydDualPackCoordinator::voltages_disagree(uint32_t now) const {
+  // Wired together, the packs cannot read 1.5 V apart for 10 s: a reading is wrong, and parallel
+  // safety would drop pack 2's limits while it is still connected.
+  return now - entered >= FRESH_MS && !datalayer.system.status.battery2_allowed_contactor_closing;
+}
+
+bool BydDualPackCoordinator::rejoin_window(uint32_t now) const {
+  return state == State::Converging && window_since && now - window_since < REJOIN_WINDOW_MS;
 }
 
 bool BydDualPackCoordinator::compatible() const {
@@ -82,15 +100,14 @@ bool BydDualPackCoordinator::compatible() const {
   return a.info.number_of_cells > 0 && a.info.number_of_cells == b.info.number_of_cells &&
          a.info.chemistry == b.info.chemistry && packs[0]->can_interface != packs[1]->can_interface &&
          !contactor_control_enabled && !contactor_control_enabled_double_battery &&
-         datalayer_extended.bydAtto3.native_termination_enabled &&
-         !datalayer.battery_settings.user_requests_forced_charging_recovery_mode &&
-         !datalayer.battery_settings.user_requests_balancing;
+         datalayer_extended.bydAtto3.native_termination_enabled && !datalayer.battery_settings.user_requests_balancing;
 }
 
 void BydDualPackCoordinator::transition(State next, uint32_t now) {
   state = next;
   entered = now;
   quiet_since = 0;
+  window_since = 0;
   reason = Reason::None;
   if (next != State::Blocked)
     clear_event(EVENT_BYD_BANK_COORD_BLOCKED);
@@ -101,6 +118,14 @@ void BydDualPackCoordinator::block(Reason why, uint32_t now) {
   reason = why;
   set_event(EVENT_BYD_BANK_COORD_BLOCKED, static_cast<uint8_t>(why));
   cancel_moves();
+  for (auto* pack : packs) {
+    // ACTIVE while open: the BMS opened on its own, and its driver would refuse a close from there.
+    if (!(pack->contactor_feedback & BydAttoBattery::BMS_FEEDBACK_MAIN_CLOSED) &&
+        pack->contactorState == BydAttoBattery::CONTACTORS_ACTIVE) {
+      pack->contactorState = BydAttoBattery::CONTACTORS_STANDBY;
+      pack->set_12D_payload(0x50, 0x14, 0x02, 0x10, 0x04, 0x31);
+    }
+  }
 }
 
 void BydDualPackCoordinator::cancel_moves() {
@@ -172,6 +197,8 @@ void BydDualPackCoordinator::update(uint32_t now) {
     return;
   }
   if (state == State::Off || (state == State::Blocked && recovery_requested)) {
+    if (state == State::Off)
+      cancel_moves();  // a close the drivers began on their own must not finish without our checks
     transition(State::Starting, now);
   }
   recovery_requested = false;
@@ -184,18 +211,20 @@ void BydDualPackCoordinator::update(uint32_t now) {
     if (state != State::Starting)
       transition(State::Starting, now);
     entered = now;
-    opened = completed = held = 0;
+    opened = 0;  // completions stay: a pause opens nothing, and a full pack must still be taken off
     reason = Reason::Stop;
     publish_control();
     return;
   }
   if (!fresh(now) || !compatible()) {
-    // Starting owns no contactor yet, so it simply waits and says why instead of latching Blocked.
+    // A move in flight cannot finish on readings it cannot trust. Otherwise nothing is moving and
+    // apply_limits() already holds power at zero, so wait and say why. Quiet time restarts after.
     const Reason why = fresh(now) ? Reason::Configuration : Reason::Telemetry;
-    if (state == State::Starting) {
-      reason = why;
-    } else if (state != State::Blocked) {
+    quiet_since = 0;
+    if (state == State::Pausing || state == State::Opening || state == State::Rejoining) {
       block(why, now);
+    } else if (state != State::Blocked) {
+      reason = why;
     }
     publish_control();
     return;
@@ -267,6 +296,10 @@ void BydDualPackCoordinator::update(uint32_t now) {
           block(Reason::Contactor, now);
           break;
         }
+        if (voltages_disagree(now)) {
+          block(Reason::Voltage, now);
+          break;
+        }
         if (completed == 3 && held == 3) {
           transition(State::Complete, now);
         } else if (completed & ~held) {
@@ -284,10 +317,12 @@ void BydDualPackCoordinator::update(uint32_t now) {
         } else if (quiet()) {
           if (!quiet_since)
             quiet_since = now;
-          const bool settled = packs[moving]->chargeSessionState == BydAttoBattery::CHG_SESSION_HOLD &&
-                               packs[moving]->chargeSessionTerminated &&
-                               now - uint32_t(packs[moving]->chargeSessionEntryMillis) >= 10000 &&
-                               !packs[moving]->cell_balance_time_active;
+          // A pack opened and closed again earlier this cycle is idle rather than resting.
+          const auto* p = packs[moving];
+          const bool settled = p->chargeSessionTerminated && !p->cell_balance_time_active &&
+                               (p->chargeSessionState == BydAttoBattery::CHG_SESSION_IDLE ||
+                                (p->chargeSessionState == BydAttoBattery::CHG_SESSION_HOLD &&
+                                 now - uint32_t(p->chargeSessionEntryMillis) >= 10000));
           if (now - quiet_since >= QUIET_MS && settled) {
             packs[moving]->request_open_contactors_optional();
             transition(State::Opening, now);
@@ -305,6 +340,8 @@ void BydDualPackCoordinator::update(uint32_t now) {
         } else if (!closed(moving) && quiet()) {
           opened |= 1 << moving;
           hold_since[moving] = now;
+          if (opened != 3)
+            packs[1 - moving]->chargeBackoffActive = false;  // our pause stopped its charge, not its BMS
           // Settling means BOTH packs are actually off the bus - not merely that both have
           // terminated. FinishingOther routes to the second open when the other pack is done.
           transition(opened == 3 ? State::Settling : State::FinishingOther, now);
@@ -339,8 +376,8 @@ void BydDualPackCoordinator::update(uint32_t now) {
         }
         mark_held(now);
         // `moving` finished last. It charged on after the first opened, so it sits higher: it goes back
-        // on once its hold is served, and discharge pulls it down until the first can rejoin.
-        if (held & (1 << moving)) {
+        // on once both holds are served, and discharge pulls it down until the first can rejoin.
+        if (held == 3) {
           command_close(moving, now);
         }
         break;
@@ -349,15 +386,16 @@ void BydDualPackCoordinator::update(uint32_t now) {
         // Joining a pack that is already on the bus has to hold its interlocks for the whole
         // precharge, not merely at the instant the close was authorised. With neither pack
         // connected there is no peer voltage to match; the BMS still owns DC-link precharge.
+        // Precharge, and the settling current between two matched packs, are the close working.
         const bool live_bus = closed(1 - moving);
-        if (!quiet()) {
-          block(Reason::Current, now);
-        } else if (live_bus && !matched()) {
-          block(Reason::Voltage, now);
-        } else if (closed(moving) && int32_t(uint32_t(packs[moving]->lastContactorFeedbackMillis) - entered) >= 0) {
+        if (closed(moving) && int32_t(uint32_t(packs[moving]->lastContactorFeedbackMillis) - entered) >= 0) {
           packs[moving]->bank_close_allowed = false;
           opened &= ~(1 << moving);
           transition(opened ? State::Converging : State::Parallel, now);
+        } else if (live_bus && !quiet()) {
+          block(Reason::Current, now);
+        } else if (live_bus && !matched()) {
+          block(Reason::Voltage, now);
         } else if (now - entered >= 20000) {
           block(Reason::Contactor, now);
         }
@@ -370,9 +408,14 @@ void BydDualPackCoordinator::update(uint32_t now) {
           block(Reason::Contactor, now);
           break;
         }
-        // The connected pack runs the house until the voltages come within the rejoin window, where
-        // apply_limits() stops all power. Once both currents settle, the open pack closes.
-        if (quiet() && matched()) {
+        // The connected pack runs the house until the voltages match, where apply_limits() stops all
+        // power for the rejoin window. A pack that sagged in under load springs back out, so the window
+        // holds rather than toggling the inverter; if it ends unmatched, the house runs before a retry.
+        if (window_since && now - window_since >= REJOIN_WINDOW_MS + REJOIN_RETRY_MS)
+          window_since = 0;
+        if (!window_since && matched())
+          window_since = now;
+        if (rejoin_window(now) && quiet() && matched()) {
           reason = Reason::None;
           if (!quiet_since)
             quiet_since = now;
@@ -380,7 +423,9 @@ void BydDualPackCoordinator::update(uint32_t now) {
             command_close(still_open, now);
         } else {
           quiet_since = 0;
-          reason = matched() ? Reason::Current : Reason::Voltage;
+          reason = rejoin_window(now) ? (matched() ? Reason::Current : Reason::Voltage)
+                   : window_since     ? Reason::Retry
+                                      : Reason::Voltage;
         }
         break;
       }
@@ -388,6 +433,8 @@ void BydDualPackCoordinator::update(uint32_t now) {
       case State::Complete:
         if (!closed(0) || !closed(1)) {
           block(Reason::Contactor, now);
+        } else if (voltages_disagree(now)) {
+          block(Reason::Voltage, now);
         } else if (completed == 0) {
           transition(State::Parallel, now);
         }
@@ -403,6 +450,9 @@ void BydDualPackCoordinator::update(uint32_t now) {
 void BydDualPackCoordinator::apply_limits() {
   if (!configured())
     return;
+  // No forced recovery charge with two packs: its fixed current knows neither which pack is on the
+  // link nor when the bank holds power at zero. Cleared before the safety layer and aggregate read it.
+  datalayer.battery_settings.user_requests_forced_charging_recovery_mode = false;
   if (!contactor_control_enabled)
     datalayer.system.status.dc_bus_live = closed(0) || closed(1);
 
@@ -424,8 +474,13 @@ void BydDualPackCoordinator::apply_limits() {
                                        state != State::Converging && state != State::Complete);
   // Otherwise a lone connected pack runs the house both ways, except inside the rejoin window where
   // current has to settle before the open pack closes. A full pack's own driver still refuses charge.
-  const bool rejoin_window = state == State::Converging && matched();
-  if (!stopped && !no_bank && !rejoin_window)
+  // Wired together the packs read alike. Apart by parallel safety's limit, a reading is wrong: hold from
+  // the first pass, before parallel safety drops pack 2's limits and the bank stops.
+  const uint16_t v1 = packs[0]->datalayer_battery->status.voltage_dV;
+  const uint16_t v2 = packs[1]->datalayer_battery->status.voltage_dV;
+  const bool disagree = (state == State::Parallel || state == State::Complete) && v1 && v2 &&
+                        std::abs(int(v1) - int(v2)) > PARALLEL_SAFETY_DV;
+  if (!stopped && !no_bank && !rejoin_window(millis()) && !disagree)
     return;
   for (auto* pack : packs) {
     pack->datalayer_battery->status.max_charge_power_W = 0;

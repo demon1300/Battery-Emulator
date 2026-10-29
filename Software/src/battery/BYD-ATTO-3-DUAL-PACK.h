@@ -26,7 +26,7 @@ class BydDualPackCoordinator {
     Complete,        // both closed and done; balancing bleeds from here, contactors closed
     Blocked
   };
-  enum class Reason : uint8_t { None, Telemetry, Configuration, Stop, Current, Voltage, Contactor, Disabled };
+  enum class Reason : uint8_t { None, Telemetry, Configuration, Stop, Current, Voltage, Contactor, Disabled, Retry };
 
   void configure(BydAttoBattery* first, BydAttoBattery* second);
   bool configured() const { return packs[0] && packs[1]; }
@@ -51,6 +51,7 @@ class BydDualPackCoordinator {
   Reason reason = Reason::None;
   uint32_t entered = 0;
   uint32_t quiet_since = 0;
+  uint32_t window_since = 0;  // when the packs last came within the rejoin window
   uint32_t hold_since[2] = {};
   uint8_t seen_termination = 0;  // consumed edges, retained across an aborted cycle
   uint8_t completed = 0;         // packs whose BMS has terminated this cycle
@@ -62,9 +63,12 @@ class BydDualPackCoordinator {
   static constexpr uint32_t FRESH_MS = 3000;
   static constexpr uint32_t QUIET_MS = 5000;
   static constexpr uint32_t MOVE_TIMEOUT_MS = 120000;
+  static constexpr uint32_t REJOIN_WINDOW_MS = 30000;
+  static constexpr uint32_t REJOIN_RETRY_MS = 120000;
   // Requires the checked 0x438 decivolt reading on BOTH packs. This is a commissioning limit,
   // not a substitute for proving precharge and inrush behaviour on the actual installation.
   static constexpr uint16_t REJOIN_DELTA_DV = 5;
+  static constexpr uint16_t PARALLEL_SAFETY_DV = 15;  // parallel_safety.cpp's limit for packs wired together
   static constexpr int16_t QUIET_CURRENT_DA = 10;
   // If the other pack has not finished in this long, the charge is not coming back today.
   static constexpr uint32_t FINISH_TIMEOUT_MS = 21600000;  // 6 h
@@ -73,6 +77,8 @@ class BydDualPackCoordinator {
   bool closed(uint8_t i) const;
   bool quiet() const;
   bool matched() const;
+  bool voltages_disagree(uint32_t now) const;
+  bool rejoin_window(uint32_t now) const;
   bool compatible() const;
   void mark_held(uint32_t now);
   void transition(State next, uint32_t now);

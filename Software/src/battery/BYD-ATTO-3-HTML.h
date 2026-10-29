@@ -861,6 +861,8 @@ class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
         return "contactor feedback did not confirm";
       case BydDualPackCoordinator::Reason::Disabled:
         return "balancing turned off while a pack was open";
+      case BydDualPackCoordinator::Reason::Retry:
+        return "the last rejoin did not settle, trying again within 2 min";
     }
     return "";
   }

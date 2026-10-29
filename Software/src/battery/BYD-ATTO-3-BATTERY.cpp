@@ -527,8 +527,9 @@ void BydAttoBattery::handle_auto_soc_calibration(bool crit_taper, uint32_t dt_ms
 void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   // Frames behind coordinated contactor decisions are eight bytes; a short one must not refresh
   // a freshness timestamp from padding.
-  if (rx_frame.DLC != 8 && (rx_frame.ID == 0x344 || rx_frame.ID == 0x345 || rx_frame.ID == 0x438 ||
-                            rx_frame.ID == 0x444 || rx_frame.ID == 0x446 || rx_frame.ID == 0x447)) {
+  if (byd_dual_pack.configured() && rx_frame.DLC != 8 &&
+      (rx_frame.ID == 0x344 || rx_frame.ID == 0x345 || rx_frame.ID == 0x438 || rx_frame.ID == 0x444 ||
+       rx_frame.ID == 0x446 || rx_frame.ID == 0x447)) {
     return;
   }
   switch (rx_frame.ID) {
@@ -1064,12 +1065,13 @@ void BydAttoBattery::handle_charge_session(unsigned long currentMillis) {
       // A terminated charge stays blocked until the pack has actually been discharged, otherwise the
       // cells relax below the band and the charge simply restarts.
       if (chargeSessionTerminated && !chargeRearmAllowed) {
-        // Only a fresh reading from a closed pack proves a real discharge. A stale sample, or an
-        // open pack's leftover value, must not rearm it.
+        // With two packs only a fresh reading from a closed pack proves a real discharge: a stale
+        // sample, or an open pack's leftover value, must not rearm it.
         const bool fresh_sample = lastCurrentSampleMillis && currentMillis - lastCurrentSampleMillis < 3000 &&
                                   lastContactorFeedbackMillis && currentMillis - lastContactorFeedbackMillis < 3000;
-        if (pack_closed && contactorState == CONTACTORS_ACTIVE && fresh_sample &&
-            current_dA <= SESSION_REARM_DISCHARGE_dA) {
+        const bool proven =
+            !byd_dual_pack.configured() || (pack_closed && contactorState == CONTACTORS_ACTIVE && fresh_sample);
+        if (proven && current_dA <= SESSION_REARM_DISCHARGE_dA) {
           if (chargeRearmDischargeSinceMillis == 0) {
             chargeRearmDischargeSinceMillis = currentMillis;
           } else if (currentMillis - chargeRearmDischargeSinceMillis >= SESSION_REARM_DWELL_MS) {
@@ -1374,7 +1376,7 @@ void BydAttoBattery::handle_contactor_control(unsigned long currentMillis) {
   if (!contactorControlInitialized) {
     previousContactorsAllowedClosed = contactorsAllowedClosed;
     contactorControlInitialized = true;
-    if (!contactorsAllowedClosed && !bank_managed) {
+    if (!contactorsAllowedClosed) {
       set_12D_payload(0x50, 0x18, 0x02, 0x20, 0x04, 0x31);  // Active-ack pattern
       contactorState = CONTACTORS_BOOT_ESTOP;
     }

@@ -199,7 +199,7 @@ static InstallationLimits installation_limits(void) {
     return {a.max_charge_power_W, a.max_discharge_power_W, a.max_charge_current_dA, a.max_discharge_current_dA,
             (a.voltage_dV > 10) ? a.voltage_dV : a.max_design_voltage_dV};
   }
-  DATALAYER_BATTERY_TYPE& b = datalayer.battery;
+  DATALAYER_BATTERY_TYPE& b = lead_battery();  // pack 1, unless it is off the link
   return {b.status.max_charge_power_W, b.status.max_discharge_power_W, b.status.max_charge_current_dA,
           b.status.max_discharge_current_dA,
           (b.status.voltage_dV > 10) ? b.status.voltage_dV : b.info.max_design_voltage_dV};

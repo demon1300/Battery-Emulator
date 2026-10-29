@@ -394,11 +394,14 @@ void update_machineryprotection(uint32_t currentMillis) {
   // Start checking that the battery is within reason. Incase we see any funny business, raise an event!
   // Don't check any battery issues if battery is not configured
   if (battery) {
+    // The installation-wide limits below act on the lead pack, whose limit caps what the inverter is
+    // allowed: pack 1, or the pack carrying the link alone while pack 1 is off it.
+    DATALAYER_BATTERY_TYPE& lead = lead_battery();
 
     // Pause function is on OR we have a critical fault event active
     if (emulator_pause_request_ON || (datalayer.system.status.system_status == FAULT)) {
-      datalayer.battery.status.max_discharge_power_W = 0;
-      datalayer.battery.status.max_charge_power_W = 0;
+      lead.status.max_discharge_power_W = 0;
+      lead.status.max_charge_power_W = 0;
     }
 
     // Temperature checks for every configured battery are done together in
@@ -410,35 +413,35 @@ void update_machineryprotection(uint32_t currentMillis) {
     //If user is requesting charge to stop at a specific voltage
     static bool charge_blocked = false;
     static bool discharge_blocked = false;
-    // Nothing to compare until pack 1 has decoded a voltage; the latches keep their state
-    if (datalayer.battery_settings.user_set_voltage_limits_active && datalayer.battery.status.voltage_dV > 0) {
+    // Nothing to compare until the lead pack has decoded a voltage; the latches keep their state
+    if (datalayer.battery_settings.user_set_voltage_limits_active && lead.status.voltage_dV > 0) {
       // --- Charge limiting with hysteresis ---
-      if (datalayer.battery.status.voltage_dV >= datalayer.battery_settings.max_user_set_charge_voltage_dV) {
+      if (lead.status.voltage_dV >= datalayer.battery_settings.max_user_set_charge_voltage_dV) {
         charge_blocked = true;  // Latch: block charging once target is hit
-      } else if (datalayer.battery.status.voltage_dV <
+      } else if (lead.status.voltage_dV <
                  (datalayer.battery_settings.max_user_set_charge_voltage_dV - HYSTERESIS_OFFSET_DV)) {
         charge_blocked = false;  // Only release when voltage drops well below target
       }
       if (charge_blocked) {
-        datalayer.battery.status.max_charge_power_W = 0;
+        lead.status.max_charge_power_W = 0;
       }
 
       // --- Discharge limiting with hysteresis ---
-      if (datalayer.battery.status.voltage_dV <= datalayer.battery_settings.max_user_set_discharge_voltage_dV) {
+      if (lead.status.voltage_dV <= datalayer.battery_settings.max_user_set_discharge_voltage_dV) {
         discharge_blocked = true;
-      } else if (datalayer.battery.status.voltage_dV >
+      } else if (lead.status.voltage_dV >
                  (datalayer.battery_settings.max_user_set_discharge_voltage_dV + HYSTERESIS_OFFSET_DV)) {
         discharge_blocked = false;
       }
       if (discharge_blocked) {
-        datalayer.battery.status.max_discharge_power_W = 0;
+        lead.status.max_discharge_power_W = 0;
       }
     }
 
     /* Full and empty are about the installation and name no pack. They follow the SOC the inverter
        is sent, which with a single battery is pack 1's own, and a BMS on the DC link reporting its
-       pack full or empty. Raised here only, so no pack can clear what another one raised. Pack 1's
-       limit caps what the inverter is allowed, so zeroing it stops the whole installation. */
+       pack full or empty. Raised here only, so no pack can clear what another one raised. Zeroing
+       the lead pack's limit stops the whole installation. */
     bool bms_full = false;
     bool bms_empty = false;
     bms_reports_full_or_empty(bms_full, bms_empty);
@@ -452,7 +455,7 @@ void update_machineryprotection(uint32_t currentMillis) {
         set_event(EVENT_BATTERY_FULL, 0);
         battery_full_event_fired = true;
       }
-      datalayer.battery.status.max_charge_power_W = 0;
+      lead.status.max_charge_power_W = 0;
     } else {
       clear_event(EVENT_BATTERY_FULL);
       battery_full_event_fired = false;
@@ -467,7 +470,7 @@ void update_machineryprotection(uint32_t currentMillis) {
           set_event(EVENT_BATTERY_EMPTY, 0);
           battery_empty_event_fired = true;
         }
-        datalayer.battery.status.max_discharge_power_W = 0;
+        lead.status.max_discharge_power_W = 0;
       } else {
         clear_event(EVENT_BATTERY_EMPTY);
         battery_empty_event_fired = false;

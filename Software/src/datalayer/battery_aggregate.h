@@ -28,6 +28,15 @@ static inline uint32_t power_W_to_current_dA(uint32_t power_W, uint16_t voltage_
 
 void snapshot_bms_limits(DATALAYER_BATTERY_TYPE& pack);
 
+/**
+ * @brief The pack the installation-wide limits act on: the safety layer's full, empty and user
+ * voltage limits, the SOC taper and the low pass filter.
+ *
+ * Pack 1, unless it has been taken off the DC link; then the first joined pack still on it, which
+ * carries the installation alone exactly as a single pack would.
+ */
+DATALAYER_BATTERY_TYPE& lead_battery();
+
 #ifndef SMALL_FLASH_DEVICE
 /**
  * @brief Whether a current sensor fitted in place of the batteries' own (the QNHCK2-16) has a
