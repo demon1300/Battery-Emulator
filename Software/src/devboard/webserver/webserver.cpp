@@ -1104,7 +1104,7 @@ void init_webserver() {
       if (!enabled && !byd_dual_pack.can_disable()) {
         request->send(409, "text/plain",
                       "Balancing can be turned off once both packs are reporting and either connected or within "
-                      "0.5 V of each other. To run without a pack, remove it in the battery settings.");
+                      "1 V of each other. To run without a pack, remove it in the battery settings.");
         return;
       }
       datalayer_extended.bydAtto3.balancing_enabled = enabled;

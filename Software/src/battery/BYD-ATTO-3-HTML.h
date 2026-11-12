@@ -854,15 +854,13 @@ class BydAtto3HtmlRenderer : public BatteryHtmlRenderer {
       case BydDualPackCoordinator::Reason::Stop:
         return "pause, fault, equipment stop or inverter permission";
       case BydDualPackCoordinator::Reason::Current:
-        return "waiting for current to stop";
+        return "waiting for current to settle";
       case BydDualPackCoordinator::Reason::Voltage:
-        return "pack voltages differ by more than 0.5 V";
+        return "pack voltages differ by more than 1 V";
       case BydDualPackCoordinator::Reason::Contactor:
         return "contactor feedback did not confirm";
       case BydDualPackCoordinator::Reason::Disabled:
         return "balancing turned off while a pack was open";
-      case BydDualPackCoordinator::Reason::Retry:
-        return "the last rejoin did not settle, trying again within 2 min";
     }
     return "";
   }

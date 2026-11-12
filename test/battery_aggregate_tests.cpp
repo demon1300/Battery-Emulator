@@ -1300,4 +1300,18 @@ TEST_F(BatteryAggregateTest, OffLinkPackIsLeftOutOfTheLink) {
   EXPECT_EQ(datalayer.aggregate.real_soc, 3000);
 }
 
+// The same with parallel headroom tracking on, where combine_pack_limits() fills the limits.
+TEST_F(BatteryAggregateTest, OffLinkPackIsLeftOutWithHeadroomTracking) {
+  packs_allowing({0, 8600});
+  EXPECT_EQ(told_W(), 0u);
+
+  datalayer.battery.status.off_dc_link = true;
+  EXPECT_EQ(told_W(), 8600u);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 8600u);
+
+  datalayer.battery2.status.off_dc_link = true;
+  EXPECT_EQ(told_W(), 0u);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0u);
+}
+
 }  // namespace

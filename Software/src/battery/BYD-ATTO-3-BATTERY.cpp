@@ -1275,10 +1275,12 @@ void BydAttoBattery::handle_full_charge_schedule(unsigned long currentMillis) {
   if (!datalayer_bydatto || datalayer_battery != &datalayer.battery) {
     return;
   }
-  if (chargeSessionTerminated && !fullChargeTerminationSeen) {
+  // With two packs the bank says when its charge is over.
+  const bool terminated = byd_dual_pack.configured() ? byd_dual_pack.charge_finished() : chargeSessionTerminated;
+  if (terminated && !fullChargeTerminationSeen) {
     datalayer_bydatto->full_charge_hours = 0;
   }
-  fullChargeTerminationSeen = chargeSessionTerminated;
+  fullChargeTerminationSeen = terminated;
 
   const uint16_t due_hours = datalayer_bydatto->full_charge_every_days * 24;
   const bool active =
