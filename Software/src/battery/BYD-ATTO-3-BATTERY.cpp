@@ -560,7 +560,8 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         lastContactorFeedbackMillis = millis();
         // b0 reports pack mode; b1 bit 0x40 reports closing/precharge/running
-        if (!prechargeEdgeSeen && ((rx_frame.data.u8[0] & BMS_FEEDBACK_PRECHARGING) || (rx_frame.data.u8[1] & 0x40))) {
+        precharge_feedback = (rx_frame.data.u8[0] & BMS_FEEDBACK_PRECHARGING) || (rx_frame.data.u8[1] & 0x40);
+        if (!prechargeEdgeSeen && precharge_feedback) {
           prechargeRampStartMillis = millis();  // BMS started precharging
           prechargeEdgeSeen = true;
         }

@@ -451,6 +451,7 @@ class BydAttoBattery : public CanBattery {
 
   uint8_t contactorState = CONTACTORS_CLOSING;  // Boot default: close right away, as before
   uint8_t contactor_feedback = 0;               // Raw 0x344 byte 0
+  bool precharge_feedback = false;              // latest 0x344 closing/precharging/running indication
   uint8_t prechargeState = PRECHARGE_WAIT;
   bool prechargeEdgeSeen = false;
   unsigned long prechargeRampStartMillis = 0;

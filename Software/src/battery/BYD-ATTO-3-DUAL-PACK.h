@@ -11,7 +11,7 @@ class BydAttoBattery;
 // pack has discharged enough to rearm.
 class BydDualPackCoordinator {
  public:
-  // Finish each pack and isolate it for its balancing hold. The last to finish goes back on first;
+  // Finish each pack and isolate it for its balancing hold. The higher pack goes back on first;
   // the other joins when the two voltages match, at whatever load the first is carrying.
   enum class State : uint8_t {
     Off,
@@ -38,6 +38,8 @@ class BydDualPackCoordinator {
   // Runs after both packs have published their values each cycle, before safety and the aggregate.
   // Only ever lowers a pack's limits, and marks a deliberately opened pack off the DC link.
   void apply_limits();
+  // Parallel safety can withdraw permission after apply_limits(), before aggregation.
+  void stop_power();
   // Both packs finished when the bank isolates them; otherwise the first to finish ends the charge.
   bool charge_finished() const;
   bool recovery_available() const { return state == State::Blocked; }
@@ -73,7 +75,6 @@ class BydDualPackCoordinator {
   static constexpr uint32_t STEADY_MS = 3000;      // matched this long at a steady current
   static constexpr int16_t STEADY_BAND_DA = 50;
   static constexpr int16_t REJOIN_MAX_CURRENT_DA = 500;
-  static constexpr uint16_t PARALLEL_SAFETY_DV = 15;  // parallel_safety.cpp's limit for packs wired together
   static constexpr int16_t QUIET_CURRENT_DA = 10;
   // If the other pack has not finished in this long, the charge is not coming back today.
   static constexpr uint32_t FINISH_TIMEOUT_MS = 21600000;  // 6 h
@@ -82,6 +83,7 @@ class BydDualPackCoordinator {
   bool closed(uint8_t i) const;
   bool quiet() const;
   bool matched(uint16_t limit_dV = REJOIN_DELTA_DV) const;
+  uint8_t higher_pack(uint8_t tie) const;
   bool voltages_disagree(uint32_t now) const;
   bool compatible() const;
   void mark_held(uint32_t now);
