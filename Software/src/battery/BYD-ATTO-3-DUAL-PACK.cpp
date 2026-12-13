@@ -364,7 +364,7 @@ void BydDualPackCoordinator::update(uint32_t now) {
 
       case State::FinishingOther: {
         const uint8_t other = 1 - moving;
-        if (closed(moving) || !closed(other)) {
+        if (closed(moving) || packs[moving]->precharge_feedback || !closed(other)) {
           block(Reason::Contactor, now);
           break;
         }
@@ -477,9 +477,10 @@ void BydDualPackCoordinator::apply_limits() {
   if (!owns_contactors())
     return;
 
+  // Pack 2 is detected after parallel safety has run, so until then it could not be counted in.
   const bool stopped = emulator_pause_request_ON || datalayer.system.status.system_status == FAULT ||
                        datalayer.system.info.equipment_stop_active || !telemetry_ok || !compatible() ||
-                       !datalayer.system.status.inverter_allows_contactor_closing;
+                       !datalayer.system.status.inverter_allows_contactor_closing || !battery2_detected;
   // Nothing may flow while a contactor opens, or while both packs are open. A lone connected pack
   // runs the house both ways, and keeps doing so while the other closes onto its bus: stopping the
   // load then would move the voltage the close was matched at. A full pack's own driver still

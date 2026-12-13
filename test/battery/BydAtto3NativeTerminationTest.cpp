@@ -1000,6 +1000,20 @@ TEST_F(BydCoordinatedTest, UnexpectedPeerPrechargeBlocksTheFirstClose) {
   EXPECT_EQ(byd_dual_pack.get_reason(), BydDualPackCoordinator::Reason::Contactor);
 }
 
+// An isolated pack that starts precharging by itself while the other finishes is caught at its
+// precharge, not a second later when its main contactor reports closed.
+TEST_P(BydCoordinatedTest, UnexpectedPrechargeOfTheIsolatedPackBlocksFinishingOther) {
+  ASSERT_NO_FATAL_FAILURE(start_both());
+  const int first = GetParam();
+  finish(first);
+  ASSERT_NO_FATAL_FAILURE(until(BankState::FinishingOther));
+  feed[first] = false;
+  packs[first]->handle_incoming_can_frame(frame(0x344, {0x44, 0x41}));
+  tick();
+  EXPECT_EQ(byd_dual_pack.get_state(), BankState::Blocked);
+  EXPECT_EQ(byd_dual_pack.get_reason(), BydDualPackCoordinator::Reason::Contactor);
+}
+
 // A pause must not clear a bank that is waiting for a person.
 TEST_F(BydCoordinatedTest, APauseDoesNotClearAStoppedBank) {
   mode[1] = 0;
@@ -1338,6 +1352,22 @@ TEST_F(BydCoordinatedTest, BootWithNoPriorVoltageAgreementCannotPublishPackOneAl
   EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
   EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
   voltage[1] = voltage[0];
+  tick();
+  EXPECT_TRUE(datalayer.system.status.battery2_allowed_contactor_closing);
+  EXPECT_GT(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_GT(datalayer.aggregate.max_discharge_power_W, 0);
+}
+
+// Machinery protection detects pack 2 only after parallel safety has run on the same pass. On a boot
+// with both packs closed, the bank holds power until then rather than publishing pack 1's limits alone.
+TEST_F(BydCoordinatedTest, BankHoldsPowerUntilPackTwoIsDetected) {
+  battery2_detected = false;
+  current[0] = current[1] = 0;
+  run_for(500);
+  ASSERT_EQ(byd_dual_pack.get_state(), BankState::Parallel);
+  EXPECT_EQ(datalayer.aggregate.max_charge_power_W, 0);
+  EXPECT_EQ(datalayer.aggregate.max_discharge_power_W, 0);
+  battery2_detected = true;  // as update_machineryprotection() sets it at the end of the first pass
   tick();
   EXPECT_TRUE(datalayer.system.status.battery2_allowed_contactor_closing);
   EXPECT_GT(datalayer.aggregate.max_charge_power_W, 0);
